@@ -1,7 +1,6 @@
 # voice-lab token-minter
 
-Hands single-use ElevenLabs tokens and Deepgram grants to the client.
-No audio flows through the Worker — just a short JSON with a token. It also proxies
+Relays the ElevenLabs conversation socket and hands Deepgram grants to the client. It also proxies
 OpenAI-style chat calls to OpenRouter for the candidate's server, metered per key
 ([LLM proxy](#llm-proxy-for-candidates)).
 
@@ -12,14 +11,26 @@ There are no zones on the account, so the address will be `*.workers.dev`.
 ```sh
 cd worker
 wrangler secret put OPENROUTER_API_KEY   # the LLM proxy; without it /llm/ answers 503
+wrangler secret put ELEVENLABS_AGENT_ID  # the agent the conversation runs on
+wrangler secret put AGENT_TICKET_SECRET  # signs /agent/ws tickets: openssl rand -hex 32
 wrangler deploy
 ```
 
 Never write secrets to files.
 
-ElevenLabs needs no key here: the agent (`AGENT_ID`, corporate account) has auth off, so its
-session token is asked for without one, and the hiring key there has no write access, which the
-keyed call requires.
+## The conversation socket
+
+| | |
+|---|---|
+| `POST /agent/token` | `{url}` — `wss://<this worker>/agent/ws?ticket=…`, ticket valid 60 s |
+| `GET /agent/ws` | WebSocket upgrade; `401` without a valid ticket, then a relay to ElevenLabs |
+
+The agent (corporate account) has auth off and allows a single Origin, which a browser
+cannot fake but the Worker sets on its own upstream socket. So the agent id lives only in
+the `ELEVENLABS_AGENT_ID` secret, and the interview key, through the ticket, is what lets
+a page talk to it. Frames and close codes pass both ways unchanged; codes that cannot be
+sent (`1005`, `1006`) become `1011`, and a refused upstream closes the page with `1011` and
+the reason. No ElevenLabs API key is involved.
 
 Merging a change under `worker/` to `main` deploys it: after CI passes,
 [`worker.yml`](../.github/workflows/worker.yml) (**Deploy Worker**) runs
@@ -102,19 +113,20 @@ After deploying, put the address you get
 `ALLOWED_ORIGINS` in `wrangler.toml` is the list of origins the Worker answers.
 Changing it needs no code edit: adjust `[vars]` and `wrangler deploy`.
 
-The candidate's endpoints (`/engine`, `/agent/token`, `/deepgram-token`, `/llm/v1/…`) answer more:
+The candidate's endpoints (`/engine`, `/agent/token`, `/agent/ws`, `/deepgram-token`, `/llm/v1/…`) answer more:
 `PREVIEW_ORIGINS`, `http://localhost` and `http://127.0.0.1` on any port (a candidate's
 dev server), and requests with no `Origin` at all (a candidate's own backend, or curl). The
 interview key is what guards them. Everything under `/admin/` answers `ALLOWED_ORIGINS`
 only; any other origin, or no origin, gets `403`.
 
-Every refusal — `403` origin, `401` key, `429` limit — writes one JSON line
+Every refusal — `403` origin, `401` key or ticket, `429` limit, an agent socket closed with
+anything but `1000` — writes one JSON line
 (`reason`, `path`, `origin`, `method`; never a token, key or IP) to Workers Logs:
 the dashboard under Workers → `voice-lab-token-minter` → Logs, or live with
 `npx wrangler tail voice-lab-token-minter --format pretty`.
 
 `PREVIEW_ORIGINS` is where pull request previews are served. They run unreviewed code,
-so they reach only the candidate's endpoints (`/engine`, `/agent/token`,
+so they reach only the candidate's endpoints (`/engine`, `/agent/token`, `/agent/ws`,
 `/deepgram-token`) and get `403` on everything under `/admin/`.
 
 For GitHub Pages the origin is the host only (`https://<org>.github.io`), without

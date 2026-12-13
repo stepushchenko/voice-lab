@@ -3,9 +3,9 @@ import { createTransport } from "./transport";
 
 const config = { workerUrl: "https://worker.test", vibeToken: "vibe" };
 
-test("sends the client token and asks the Worker for a session token", async () => {
+test("sends the client token and asks the Worker for the agent socket", async () => {
   const fetchImpl = vi.fn().mockResolvedValue(
-    new Response(JSON.stringify({ token: "sess", agentId: "agent_1" }), { status: 200 }),
+    new Response(JSON.stringify({ url: "wss://worker.test/agent/ws?ticket=t" }), { status: 200 }),
   );
 
   const out = await createTransport(config, fetchImpl).agentToken();
@@ -13,7 +13,7 @@ test("sends the client token and asks the Worker for a session token", async () 
   const [url, init] = fetchImpl.mock.calls[0];
   expect(String(url)).toBe("https://worker.test/agent/token");
   expect(init.headers["x-vibe-token"], "the Worker gates on this").toBe("vibe");
-  expect(out).toEqual({ token: "sess", agentId: "agent_1" });
+  expect(out).toEqual({ url: "wss://worker.test/agent/ws?ticket=t" });
 });
 
 test("surfaces a rejected token instead of returning nothing", async () => {

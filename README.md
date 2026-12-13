@@ -16,7 +16,8 @@ npm run dev     # http://localhost:5173
 
 The conversation runs on [ElevenLabs
 Agents](https://elevenlabs.io/docs/agents-platform/overview), so it needs a deployed Worker
-(`worker/`) to mint session tokens and a client token to reach it.
+(`worker/`) and a client token to reach it. The conversation socket goes through the Worker,
+which holds the agent id as a secret; the page and this repository never see it.
 
 `VITE_WORKER_URL` is a repository variable and ends up in the bundle: the Worker's address
 is not a secret, access is gated by its origin list and by the token. The token itself is
@@ -58,7 +59,8 @@ page: [docs/deploy.md](docs/deploy.md#where-previews-live).
 - `src/lib/` — transport, config, token storage, the mouth's signal path
 - `src/lib/persona.ts` — the agent's role, sent as an override when the session opens
 - `src/scene/` — the scene; reads the event stream only and knows nothing about the pipeline
-- `worker/` — Cloudflare Worker minting short-lived tokens (no audio flows through it)
+- `worker/` — Cloudflare Worker: interview keys, short-lived grants, and the relay for the
+  ElevenLabs conversation socket
 - `tools/` — sprite builder for the character
 
 More detail, by area: [docs/](docs/). Working on the code: [CLAUDE.md](./CLAUDE.md).

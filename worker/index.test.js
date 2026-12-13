@@ -76,7 +76,8 @@ function fakeLimiter(limit) {
 function env(over = {}) {
   return {
     ALLOWED_ORIGINS: ORIGIN,
-    AGENT_ID: "agent_test",
+    ELEVENLABS_AGENT_ID: "agent_test",
+    AGENT_TICKET_SECRET: "ticket-secret",
     ELEVENLABS_API_KEY: "el-key",
     ADMIN_TOKEN: "admin-secret",
     KEYS: fakeKv(LIVE_KEYS),
@@ -132,20 +133,21 @@ function stubElevenLabs() {
 
 beforeEach(() => vi.restoreAllMocks());
 
-describe("minting a session token", () => {
+describe("asking for the agent socket", () => {
   it("accepts a live key on the ElevenLabs engine", async () => {
     stubElevenLabs();
     const r = await worker.fetch(req("/agent/token", { headers: { "x-vibe-token": "vibe_el" } }), env());
     expect(r.status).toBe(200);
-    expect((await r.json()).token).toBe("session-token");
+    expect((await r.json()).url).toContain("/agent/ws?ticket=");
   });
 
-  it("asks ElevenLabs for the session token without the API key", async () => {
+  it("hands out a socket on this Worker, never the agent id", async () => {
     const fetchSpy = stubElevenLabs();
-    await worker.fetch(req("/agent/token", { headers: { "x-vibe-token": "vibe_el" } }), env());
-    const [url, init] = fetchSpy.mock.calls[0];
-    expect(String(url)).toContain("agent_id=agent_test");
-    expect(new Headers(init?.headers).has("xi-api-key")).toBe(false);
+    const r = await worker.fetch(req("/agent/token", { headers: { "x-vibe-token": "vibe_el" } }), env());
+    const text = await r.text();
+    expect(JSON.parse(text).url).toMatch(/^wss:\/\/worker\.test\/agent\/ws\?ticket=./);
+    expect(text).not.toContain("agent_test");
+    expect(fetchSpy, "nothing is asked of ElevenLabs until the socket opens").not.toHaveBeenCalled();
   });
 
   it("no longer honours a permanent token from the environment: every key expires", async () => {
@@ -310,7 +312,7 @@ describe("a pull request preview", () => {
   const PREVIEW = "https://previews.example.test";
   const withPreview = (over = {}) => env({ PREVIEW_ORIGINS: PREVIEW, ...over });
 
-  it("can mint a session token with an interview key", async () => {
+  it("can ask for the agent socket with an interview key", async () => {
     stubElevenLabs();
     const r = await worker.fetch(
       req("/agent/token", { origin: PREVIEW, headers: { "x-vibe-token": "vibe_el" } }),
@@ -854,7 +856,7 @@ describe("limits on spending minutes", () => {
   });
 
   it("stops minting for a key once its limiter runs out", async () => {
-    const fetchSpy = stubElevenLabs();
+    stubElevenLabs();
     const limiter = fakeLimiter(6);
     const e = env({ TOKEN_KEY_LIMIT: limiter });
     const statuses = [];
@@ -863,7 +865,6 @@ describe("limits on spending minutes", () => {
       statuses.push(r.status);
     }
     expect(statuses).toEqual([200, 200, 200, 200, 200, 200, 429]);
-    expect(fetchSpy).toHaveBeenCalledTimes(6);
     expect([...limiter.counts.keys()].join(), "the limiter never sees the key itself").not.toContain("vibe_el");
   });
 
@@ -909,7 +910,7 @@ describe("a key reaches only its own engine", () => {
   });
 
   it("answers 403, not 429, to the wrong engine even when the key's budget is spent", async () => {
-    const fetchSpy = stubElevenLabs();
+    stubElevenLabs();
     const limiter = fakeLimiter(1);
     const e = env({ DEEPGRAM_API_KEY: "dg-secret", TOKEN_KEY_LIMIT: limiter });
     const call = (path) => worker.fetch(req(path, { headers: { "x-vibe-token": "vibe_el" } }), e);
@@ -917,7 +918,6 @@ describe("a key reaches only its own engine", () => {
     expect((await call("/deepgram-token")).status).toBe(403);
     expect((await call("/deepgram-token")).status).toBe(403);
     expect([...limiter.counts.values()], "the refused requests spent nothing").toEqual([1]);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
   it("will not mint an ElevenLabs token for a Deepgram key", async () => {

@@ -4,6 +4,7 @@ import {
 } from "./signin.js";
 import { guard } from "./guard.js";
 import { LLM_PATHS, MAX_BUDGET_USD, budgetUsdOf, handleLlm, parseBudget, spentUsd } from "./llm.js";
+import { AGENT_SOCKET_PATH, agentConfigMissing, handleAgentSocket, issueTicket, socketUrl } from "./agent.js";
 
 export { AddressGuard } from "./guard.js";
 export { LlmBudget } from "./llm.js";
@@ -18,7 +19,7 @@ export { LlmBudget } from "./llm.js";
  * We echo the request Origin back instead of writing `*`, so `Vary: Origin` is
  * mandatory: without it a CDN can serve a cached header to a different origin.
  */
-const CANDIDATE_PATHS = ["/engine", "/agent/token", "/deepgram-token", ...LLM_PATHS];
+const CANDIDATE_PATHS = ["/engine", "/agent/token", AGENT_SOCKET_PATH, "/deepgram-token", ...LLM_PATHS];
 
 const originList = (value) => (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -36,12 +37,13 @@ function originAllowed(origin, path, env) {
  * after the fact. Only what is already public in the request line: no token, key or IP.
  * A key id in an admin path is a hash, but it still names one key, so it is masked.
  */
-function logRefusal(reason, req, path) {
+function logRefusal(reason, req, path, extra = {}) {
   console.log(JSON.stringify({
     reason,
     path: path.startsWith("/admin/keys/") ? "/admin/keys/:id" : path,
     origin: req.headers.get("origin"),
     method: req.method,
+    ...extra,
   }));
 }
 
@@ -306,6 +308,14 @@ export default {
       return handleLlm(req, env, ctx, { path, json, refuse: (reason) => logRefusal(reason, req, path) });
     }
 
+    if (path === AGENT_SOCKET_PATH) {
+      return handleAgentSocket(req, env, {
+        json,
+        refuse,
+        log: (reason, extra) => logRefusal(reason, req, path, extra),
+      });
+    }
+
     if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
     if (path !== "/engine" && !Object.hasOwn(ENDPOINT_ENGINE, path)) return json({ error: "not found" }, 404);
 
@@ -329,17 +339,12 @@ export default {
     // Asked before every conversation, so a switch in the admin page applies to the next one.
     if (path === "/engine") return json({ engine: who.engine });
 
-    // Session token for ElevenLabs Agents: short-lived and scoped to one conversation, so
-    // it can safely reach the browser. Asked without an API key: the agent has auth off and
-    // the hiring key in the corporate account may not write to agents, which the keyed call
-    // needs (401 missing_permissions). The interview key above is what guards this path.
+    // Not a token from ElevenLabs but a ticket for our own socket (agent.js): the agent id
+    // never reaches the page, and the agent only answers the Origin the Worker sets.
     if (path === "/agent/token") {
-      const r = await fetch(
-        `https://api.elevenlabs.io/v1/convai/conversation/token?agent_id=${env.AGENT_ID}`,
-      );
-      if (!r.ok) return json({ error: "upstream failed", status: r.status }, 502);
-      const body = await r.json();
-      return json({ token: body.token, agentId: env.AGENT_ID });
+      const missing = agentConfigMissing(env);
+      if (missing) return refuse("agent_not_configured", 503, `agent proxy not configured: ${missing} is not set`);
+      return json({ url: socketUrl(req.url, await issueTicket(env.AGENT_TICKET_SECRET)) });
     }
 
     // Deepgram's grant lives 30 seconds and is only checked when the socket opens, so it

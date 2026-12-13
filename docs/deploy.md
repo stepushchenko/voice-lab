@@ -25,7 +25,11 @@ Needs two repository secrets:
 
 The provider keys (`DEEPGRAM_API_KEY`, `OPENROUTER_API_KEY`, `ADMIN_TOKEN`) are bound to the
 Worker with `wrangler secret put` and are untouched by a deploy, so they never pass through
-CI. `AGENT_ID` is plain `[vars]` — a session token is still required, so it is not a secret.
+CI. So are the two the conversation needs: `ELEVENLABS_AGENT_ID` (the agent; this repository
+is public and must not name it) and `AGENT_TICKET_SECRET` (signs the one-minute tickets for
+`/agent/ws`, any random string, e.g. `openssl rand -hex 32`). Without either, `/agent/token`
+answers `503` naming the missing one. Replacing the agent is one `wrangler secret put
+ELEVENLABS_AGENT_ID`, no deploy.
 
 A Worker deployed without `OPENROUTER_API_KEY` runs as before; only the LLM proxy answers
 `503`. Put the secret before telling a candidate about the proxy. The proxy's spend meter is
@@ -52,7 +56,7 @@ Worker; everyone else gets 403. It includes `:5173` for the dev server and `:417
 
 Previews are served from `https://unimatch-screening.github.io`, listed apart in
 `PREVIEW_ORIGINS`. That origin reaches only what a candidate's page calls — `/engine`,
-`/agent/token`, `/deepgram-token` — and gets 403 on everything under `/admin/`. An Origin
+`/agent/token`, `/agent/ws`, `/deepgram-token` — and gets 403 on everything under `/admin/`. An Origin
 header is easy to forge outside a browser, so this is a second line, not the first: the
 first is that preview code runs on an origin that holds no admin session at all.
 

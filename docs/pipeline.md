@@ -7,6 +7,18 @@ reference](https://elevenlabs.io/docs/agents-platform/libraries/java-script). We
 steps; we own their presentation. [`agentSession.ts`](../src/lib/pipeline/agentSession.ts)
 translates SDK events into the stage stream the scene draws.
 
+## Connection
+
+1. The page posts its interview key to `POST /agent/token` on the Worker and gets back
+   `wss://<worker>/agent/ws?ticket=…` — a ticket signed by the Worker, valid for a minute.
+2. The SDK opens that URL as `signedUrl` over `websocket`.
+3. The Worker checks the ticket and opens its own socket to ElevenLabs with the agent id
+   (`ELEVENLABS_AGENT_ID`, a Worker secret) and the one Origin the agent allows, then relays
+   frames and close codes both ways. A `3000` or `1008` from the agent reaches the page as is.
+
+The agent id never reaches the browser, so knowing the repository is not enough to start a
+conversation. LiveKit/WebRTC is not an option: the agent rejects it with `3000`.
+
 ## Stage mapping
 
 | Stage | Opened by | Closed by |

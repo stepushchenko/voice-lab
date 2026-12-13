@@ -11,8 +11,8 @@ export interface LlmMessage {
 }
 
 export interface Transport {
-  /** Session token for ElevenLabs Agents; the API key stays in the Worker. */
-  agentToken(): Promise<{ token: string; agentId: string }>;
+  /** Socket URL of the Worker's agent proxy, with a ticket valid for about a minute. */
+  agentToken(): Promise<{ url: string }>;
   /** Short-lived Deepgram grant; it only has to be valid while the socket opens. */
   deepgramToken(): Promise<{ token: string }>;
   /** Which engine this key was set to in the admin page. */
@@ -45,10 +45,9 @@ export function createTransport(cfg: TransportConfig, fetchImpl: FetchLike = fet
 
 
   return {
-    /** Session token for ElevenLabs Agents, minted by the Worker. */
     agentToken: async () => {
       const r = await post("/agent/token");
-      return (await r.json()) as { token: string; agentId: string };
+      return (await r.json()) as { url: string };
     },
 
     deepgramToken: async () => {

@@ -11,9 +11,8 @@ enabled = true
 head_sampling_rate = 1
 
 [vars]
-# The ElevenLabs Agent this page talks to. Not a secret: a session token is still
-# required, and that is minted server-side.
-AGENT_ID = "agent_6301m9jv9nzqf6p8va8z44j7avwy"
+# The ElevenLabs agent id is a secret (ELEVENLABS_AGENT_ID), not a var: the conversation
+# runs through /agent/ws, and the id must not sit in this public repository. See agent.js.
 # Who may call the Worker from a browser: the deployed frontend on GitHub Pages
 # plus local development. Only this list reaches /admin/. The candidate's endpoints
 # also answer PREVIEW_ORIGINS, http://localhost and http://127.0.0.1 on any port, and

@@ -28,6 +28,8 @@ vi.mock("@elevenlabs/client", () => ({
 
 afterEach(() => vi.restoreAllMocks());
 
+const PROXY_URL = "wss://worker.test/agent/ws?ticket=t";
+
 async function harness() {
   const bus = new EventBus();
   const events: PipelineEvent[] = [];
@@ -37,7 +39,7 @@ async function harness() {
 
   const session = new AgentSession({
     bus,
-    transport: { agentToken: async () => ({ token: "t", agentId: "agent-mock" }) } as never,
+    transport: { agentToken: async () => ({ url: PROXY_URL }) } as never,
     onTurn: (m) => turns.push(m),
     onEnded: () => {},
   });
@@ -93,11 +95,12 @@ test("a disconnect closes every open lane", async () => {
   expect(closed).toContain("playback");
 });
 
-test("the session connects by agent id over websocket, not with a LiveKit token", async () => {
+test("the session connects to the Worker's socket, never to the agent by id", async () => {
   await harness();
 
-  expect(startOptions.agentId).toBe("agent-mock");
+  expect(startOptions.signedUrl).toBe(PROXY_URL);
   expect(startOptions.connectionType).toBe("websocket");
+  expect(startOptions).not.toHaveProperty("agentId");
   expect(startOptions).not.toHaveProperty("conversationToken");
 });
 

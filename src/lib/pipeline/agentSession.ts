@@ -87,12 +87,12 @@ export class AgentSession implements VoiceSession {
   async start(): Promise<void> {
     if (this.running) return;
 
-    // The worker call is kept: it gates access by Origin, even though only agentId is used.
-    const { agentId } = await this.deps.transport.agentToken();
+    // The socket goes to our Worker, which holds the agent id and relays to ElevenLabs.
+    const { url } = await this.deps.transport.agentToken();
     this.resetTurn();
 
     this.conversation = await Conversation.startSession({
-      agentId,
+      signedUrl: url,
       // Through LiveKit the agent rejects the page domain with 3000 (INFRAOPS-1026).
       connectionType: "websocket",
 
