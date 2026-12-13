@@ -37,7 +37,7 @@ async function harness() {
 
   const session = new AgentSession({
     bus,
-    transport: { agentToken: async () => ({ token: "t", agentId: "a" }) } as never,
+    transport: { agentToken: async () => ({ token: "t", agentId: "agent-mock" }) } as never,
     onTurn: (m) => turns.push(m),
     onEnded: () => {},
   });
@@ -91,6 +91,14 @@ test("a disconnect closes every open lane", async () => {
   const closed = lanes(events, "stage-end");
   expect(closed).toContain("stt");
   expect(closed).toContain("playback");
+});
+
+test("the session connects by agent id over websocket, not with a LiveKit token", async () => {
+  await harness();
+
+  expect(startOptions.agentId).toBe("agent-mock");
+  expect(startOptions.connectionType).toBe("websocket");
+  expect(startOptions).not.toHaveProperty("conversationToken");
 });
 
 test("the role is sent with the handshake, not left to the agent's own prompt", async () => {

@@ -87,11 +87,14 @@ export class AgentSession implements VoiceSession {
   async start(): Promise<void> {
     if (this.running) return;
 
-    const { token } = await this.deps.transport.agentToken();
+    // The worker call is kept: it gates access by Origin, even though only agentId is used.
+    const { agentId } = await this.deps.transport.agentToken();
     this.resetTurn();
 
     this.conversation = await Conversation.startSession({
-      conversationToken: token,
+      agentId,
+      // Through LiveKit the agent rejects the page domain with 3000 (INFRAOPS-1026).
+      connectionType: "websocket",
 
       // The role travels with the handshake: the server applies it only at start.
       overrides: { agent: { prompt: { prompt: SYSTEM_PROMPT } } },
