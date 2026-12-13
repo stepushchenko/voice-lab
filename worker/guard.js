@@ -9,10 +9,16 @@ const MINUTE = 60_000;
 /** The code dies ten minutes after it is sent, or after this many wrong guesses. */
 export const CODE_TTL_MS = 10 * MINUTE;
 export const MAX_TRIES = 5;
-/** Codes per address: a short window for a fat finger, a daily ceiling for a script. */
+/**
+ * Codes per address and source: a short window for a fat finger, a daily ceiling for a
+ * script. Counted per source, otherwise anyone who knows an admin's address could spend
+ * that admin's codes for the day.
+ */
 export const CODE_LIMIT = 3;
 export const CODE_LIMIT_WINDOW_MS = 15 * MINUTE;
 export const CODES_PER_DAY = 10;
+/** Codes per address from all sources together, so many machines still cannot farm codes. */
+export const CODES_PER_DAY_PER_ADDRESS = 30;
 const DAY_MS = 24 * 60 * MINUTE;
 /** Above this many wrong codes or code requests per window: a person burns a code at five. */
 export const ALERT_THRESHOLD = 10;
@@ -25,27 +31,44 @@ const HOUR_MS = 60 * MINUTE;
 const recent = (stamps, now, window) => (stamps ?? []).filter((t) => now - t < window);
 
 /** Time between the last alert and now has to cover a whole window before the next one. */
-function shouldAlert(store, count, now) {
-  if (count <= ALERT_THRESHOLD) return false;
+export function alertSlot(store, { now }) {
   const last = store.get("alertedAt") ?? 0;
-  if (now - last < ALERT_WINDOW_MS) return false;
+  if (now - last < ALERT_WINDOW_MS) return { ok: false };
   store.put("alertedAt", now);
-  return true;
+  return { ok: true };
+}
+
+const shouldAlert = (store, count, now) => count > ALERT_THRESHOLD && alertSlot(store, { now }).ok;
+
+/** Each source's issue times over the last day; sources gone quiet are dropped. */
+function issuedBySource(store, now) {
+  const entries = Object.entries(store.get("issuedBy") ?? {})
+    .map(([source, stamps]) => [source, recent(stamps, now, DAY_MS)])
+    .filter(([, stamps]) => stamps.length > 0);
+  return Object.fromEntries(entries);
+}
+
+function refusal(issued, mine, now) {
+  if (mine.filter((t) => now - t < CODE_LIMIT_WINDOW_MS).length >= CODE_LIMIT) return "window";
+  if (mine.length >= CODES_PER_DAY) return "daily";
+  if (issued.length >= CODES_PER_DAY_PER_ADDRESS) return "address";
+  return null;
 }
 
 /** Records a code request; stores the new code's hash only if the address is under its caps. */
-export function issue(store, { hash, now }) {
+export function issue(store, { hash, source = "unknown", now }) {
   const requests = [...recent(store.get("requests"), now, ALERT_WINDOW_MS), now];
   store.put("requests", requests);
   const alert = shouldAlert(store, requests.length, now) ? requests.length : 0;
 
   const issued = recent(store.get("issued"), now, DAY_MS);
-  const inWindow = issued.filter((t) => now - t < CODE_LIMIT_WINDOW_MS).length;
-  if (inWindow >= CODE_LIMIT || issued.length >= CODES_PER_DAY) {
-    return { issued: false, reason: inWindow >= CODE_LIMIT ? "window" : "daily", alert };
-  }
+  const bySource = issuedBySource(store, now);
+  const mine = bySource[source] ?? [];
+  const reason = refusal(issued, mine, now);
+  if (reason) return { issued: false, reason, alert };
 
   store.put("issued", [...issued, now]);
+  store.put("issuedBy", { ...bySource, [source]: [...mine, now] });
   store.put("code", { hash, tries: 0, expiresAt: now + CODE_TTL_MS });
   return { issued: true, alert };
 }
@@ -88,7 +111,7 @@ export function mint(store, { now }) {
   return { ok: true };
 }
 
-const OPS = { issue, verify, mint };
+const OPS = { issue, verify, mint, alertSlot };
 
 /**
  * Plain class with a fetch handler rather than an RPC subclass: `DurableObject` comes from

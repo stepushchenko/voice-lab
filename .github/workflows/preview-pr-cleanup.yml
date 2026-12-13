@@ -1,13 +1,14 @@
 name: preview-pr-cleanup
 
-# Drops a fork's preview when its pull request closes. pull_request_target, because a
-# fork's own `pull_request` run gets a read-only token and could not push the removal.
-# What makes that trigger dangerous is checking out and running the pull request's code
-# with the write token; this job checks out only the previews repository and deletes one
-# directory whose name comes from GitHub's event, not from the fork.
+# Drops fork previews whose pull request has closed. A sweep on a schedule rather than a
+# `pull_request_target` run on close: GitHub now refuses that trigger on public
+# repositories by default (every run ended in startup_failure), and the sweep needs no
+# event from a fork at all — the directory names are checked against GitHub's own record
+# of each pull request.
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] -- no checkout of the PR, see above
-    types: [closed]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -20,7 +21,6 @@ env:
 
 jobs:
   remove:
-    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -39,36 +39,53 @@ jobs:
           # Kept on purpose: this checkout is the one that pushes.
           persist-credentials: true
 
-      - name: Drop the preview
-        env:
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          cd site
-          [ -d "pr-$PR" ] || { echo "no preview for pr-$PR"; exit 0; }
-          rm -rf "pr-$PR"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -q -m "Drop preview $GITHUB_REPOSITORY#$PR"
-          git push -q origin HEAD:gh-pages
-
-      - name: Retire the link
+      - name: Drop the previews of closed pull requests
+        id: drop
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          for dep in $(gh api "repos/$REPO/deployments?environment=fork-preview&per_page=100" \
-              --jq ".[] | select(.payload.pr == $PR) | .id"); do
-            gh api -X POST "repos/$REPO/deployments/$dep/statuses" -f state=inactive --silent || true
+          cd site
+          dropped=()
+          for dir in pr-*/; do
+            [ -d "$dir" ] || continue
+            n=${dir#pr-}; n=${n%/}
+            [[ "$n" =~ ^[0-9]+$ ]] || continue
+            # An API hiccup reads as "unknown", never as closed: a preview is not dropped on a guess.
+            state=$(gh api "repos/$REPO/pulls/$n" --jq .state 2>/dev/null || echo unknown)
+            if [ "$state" = closed ]; then
+              rm -rf "$dir"
+              dropped+=("$n")
+            fi
           done
+          echo "prs=${dropped[*]}" >> "$GITHUB_OUTPUT"
+          [ "${#dropped[@]}" -gt 0 ] || { echo "no closed pull request has a preview"; exit 0; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Drop previews of closed $GITHUB_REPOSITORY pull requests: ${dropped[*]}"
+          git push -q origin HEAD:gh-pages
 
+      - name: Retire the links
+        if: steps.drop.outputs.prs != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PRS: ${{ steps.drop.outputs.prs }}
+        run: |
+          set -euo pipefail
           marker='<!-- fork-preview -->'
-          existing=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1)
-          if [ -n "$existing" ]; then
-            body=$(printf '%s\n\nThe preview was removed when this pull request closed. Reopening it builds a new one.' "$marker")
-            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -f body="$body" --silent
-          fi
+          body=$(printf '%s\n\nThe preview was removed when this pull request closed. Reopening it builds a new one.' "$marker")
+          for PR in $PRS; do
+            for dep in $(gh api "repos/$REPO/deployments?environment=fork-preview&per_page=100" \
+                --jq ".[] | select(.payload.pr == $PR) | .id"); do
+              gh api -X POST "repos/$REPO/deployments/$dep/statuses" -f state=inactive --silent || true
+            done
+
+            existing=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1)
+            if [ -n "$existing" ]; then
+              gh api -X PATCH "repos/$REPO/issues/comments/$existing" -f body="$body" --silent
+            fi
+          done

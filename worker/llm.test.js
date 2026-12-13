@@ -420,7 +420,7 @@ describe("spending in the admin list", () => {
       await worker.fetch(admin("/admin/keys", { method: "POST", body: { budgetUsd: 1 } }), e)
     ).json();
     expect([plain.budgetUsd, small.budgetUsd]).toEqual([5, 1]);
-    expect(JSON.parse(e.KEYS.store.get(`key:${small.token}`)).budgetUsd).toBe(1);
+    expect(JSON.parse(e.KEYS.store.get(`key2:${small.id}`)).budgetUsd).toBe(1);
   });
 
   it("still lists the keys when one meter cannot be read", async () => {

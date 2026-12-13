@@ -51,8 +51,9 @@ is no live agent to talk to.
 ## Origins
 
 `ALLOWED_ORIGINS` in [`wrangler.toml`](../worker/wrangler.toml) lists who may call the
-Worker; everyone else gets 403. It includes `:5173` for the dev server and `:4173` for
-`vite preview`, because checking the production build locally runs on the latter.
+Worker's admin API; everyone else gets 403 there. It is the published site only: a local
+dev server or `vite preview` still reaches the candidate's endpoints on any localhost port,
+but not `/admin/`, so `?admin` works only on the published page.
 
 Previews are served from `https://unimatch-screening.github.io`, listed apart in
 `PREVIEW_ORIGINS`. That origin reaches only what a candidate's page calls — `/engine`,
@@ -133,13 +134,12 @@ starts nothing, open the pull request (or `GET /pulls/<N>`) so GitHub recomputes
 merge, and label it again. A first-time contributor's own pushes still wait for a
 maintainer to approve the run, as every workflow here does.
 
-When the pull request closes,
+Within an hour of the pull request closing,
 [`preview-pr-cleanup.yml`](../.github/workflows/preview-pr-cleanup.yml) deletes its
-directory, marks the deployment inactive and edits the comment. It uses
-`pull_request_target` because the fork's own `pull_request` run cannot push; the risk of
-that trigger is running the pull request's code with the write token, and this job checks
-out nothing but the previews repository and takes the number from GitHub's event, not
-from the fork.
+directory, marks the deployment inactive and edits the comment. It is an hourly sweep
+over the `pr-<N>/` directories, asking GitHub whether each pull request is closed, not a
+`pull_request_target` run on close: GitHub refuses that trigger on public repositories by
+default, and the sweep takes no input from a fork at all.
 
 The three preview workflows share the `previews` concurrency group. Branch previews
 (`branch/<name>/`) and fork previews (`pr-<N>/`) prune separately — four of each, oldest
@@ -150,7 +150,8 @@ requests.
 
 Two things this does not change. Whether a first-time contributor's run waits for
 "Approve and run" is the organisation's Actions setting, untouched here. And previews of
-different pull requests share one origin, so one candidate's preview can read an interview
-key saved in the same browser by another's. Those keys live hours and are tied to one
-engine; review a fork's preview with a key issued for that review, and forget it
-afterwards.
+different pull requests share one origin. A preview build keeps the pasted interview key
+in memory only, so a reload asks for it again and nothing is left in the origin's
+IndexedDB for another preview to read; but a preview runs the pull request's own copy of
+that code, so a key pasted into a hostile one is still exposed there. Review a fork's
+preview with a key issued for that review, and revoke it afterwards.

@@ -32,6 +32,21 @@ const sessionKey = async (token) => `${SESSION_PREFIX}${await sha256(token)}`;
 
 const normalise = (email) => String(email ?? "").trim().toLowerCase();
 
+/**
+ * The only page a code belongs on. Said in every DM because a pull request preview can draw
+ * a convincing copy of the sign-in form, and the code is all it would need.
+ */
+export const ADMIN_PAGE_URL = "https://unimatch-hiring.github.io/voice-lab/?admin";
+
+/** Guard instance that throttles alerts across addresses; not an address, so no code lives there. */
+const ALERTS_GUARD = "alerts";
+
+/**
+ * How logs name an address: enough to match lines for one address, without writing down
+ * whatever anyone typed into the form.
+ */
+const emailTag = async (email) => (await sha256(email)).slice(0, 12);
+
 export const clientIp = (req) => req.headers.get("cf-connecting-ip") ?? "unknown";
 
 /**
@@ -72,20 +87,20 @@ function randomToken() {
 }
 
 /**
- * DMs a person by Slack user ID.
+ * Posts to a Slack conversation: a person's DM by their user ID, or a channel by its ID.
  *
  * By ID rather than by address: resolving an address needs `users:read.email`, and this
  * token is shared with Hermes — addressing the DM directly keeps the only scope we depend
  * on down to `chat:write`.
  */
-async function slackDm(env, userId, text) {
+async function slackDm(env, channel, text) {
   const r = await fetch("https://slack.com/api/chat.postMessage", {
     method: "POST",
     headers: {
       authorization: `Bearer ${env.SLACK_BOT_TOKEN}`,
       "content-type": "application/json; charset=utf-8",
     },
-    body: JSON.stringify({ channel: userId, text }),
+    body: JSON.stringify({ channel, text }),
   });
   const sent = await r.json();
   // Undelivered looks exactly like never-requested from the outside, so the reason has to
@@ -94,8 +109,17 @@ async function slackDm(env, userId, text) {
   return sent.ok === true;
 }
 
-/** Tells every admin on the list, through the same DM channel the codes use. */
+/**
+ * One alert per window across all addresses: a script working through the list would
+ * otherwise send each admin one DM per address it tries. SLACK_ALERT_CHANNEL, when set,
+ * takes the alert instead of every admin's DMs.
+ */
 async function alertAdmins(env, text) {
+  if (!(await guard(env, ALERTS_GUARD, "alertSlot")).ok) return;
+  if (env.SLACK_ALERT_CHANNEL) {
+    await slackDm(env, env.SLACK_ALERT_CHANNEL, text);
+    return;
+  }
   const { keys } = await env.KEYS.list({ prefix: "admin:" });
   const ids = await Promise.all(keys.map(({ name }) => env.KEYS.get(name)));
   await Promise.all(ids.filter(Boolean).map((id) => slackDm(env, id, text)));
@@ -135,13 +159,21 @@ export async function requestCode(req, env, json, ctx) {
 
     const code = digits(CODE_DIGITS);
     // The guard keeps a hash: reading its storage must not be enough to sign in.
-    const result = await guard(env, email, "issue", { hash: await sha256(`${email}:${code}`) });
-    if (!result.issued) console.warn("signin code refused", { email, ip, reason: result.reason });
+    // The caps count per source, so a stranger asking for someone's codes spends only their own.
+    const result = await guard(env, email, "issue", {
+      hash: await sha256(`${email}:${code}`),
+      source: await sha256(ip),
+    });
+    if (!result.issued) console.warn("signin code refused", { email: await emailTag(email), ip, reason: result.reason });
     if (result.alert) {
       await alertAdmins(env, `voice-lab: ${result.alert} sign-in code requests for ${email} in 10 minutes, latest from ${ip}.`);
     }
     if (result.issued) {
-      await slackDm(env, slackId, `voice-lab admin code: *${code}*\nGood for 10 minutes.`);
+      await slackDm(
+        env,
+        slackId,
+        `voice-lab admin code: *${code}*\nGood for 10 minutes.\nEnter it only at ${ADMIN_PAGE_URL} — nowhere else.`,
+      );
     }
   };
 
@@ -158,13 +190,13 @@ export async function verifyCode(req, env, json, ctx) {
   const ip = clientIp(req);
 
   if (!(await withinLimit(env.VERIFY_IP_LIMIT, ip)) || !(await withinLimit(env.VERIFY_LIMIT, email))) {
-    console.warn("signin verify limited", { email, ip });
+    console.warn("signin verify limited", { email: await emailTag(email), ip });
     return json({ error: "too many attempts" }, 429);
   }
 
   const result = await guard(env, email, "verify", { hash: await sha256(`${email}:${code}`) });
   if (!result.ok) {
-    console.warn("signin verify failed", { email, ip, reason: result.reason });
+    console.warn("signin verify failed", { email: await emailTag(email), ip, reason: result.reason });
     if (result.alert) {
       await later(ctx, alertAdmins(env, `voice-lab: ${result.alert} wrong sign-in codes for ${email} in 10 minutes, latest from ${ip}.`));
     }
@@ -227,8 +259,8 @@ export async function addPerson(req, env, json) {
 }
 
 /**
- * Takes someone off the list. Never the caller and never the last one: either leaves the
- * tool with nobody who can let anyone back in short of the bootstrap password.
+ * Takes someone off the list. Never the caller and never the last one: an empty list
+ * hands the tool back to whoever holds the bootstrap password.
  */
 export async function removePerson(email, who, env, json) {
   const target = normalise(email);

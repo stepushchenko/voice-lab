@@ -22,7 +22,7 @@ describe("admin route", () => {
     render(<Admin />);
 
     fireEvent.change(await screen.findByLabelText(/work email/i), {
-      target: { value: "stas@unimatch.ai" },
+      target: { value: "admin@example.test" },
     });
     fireEvent.click(screen.getByRole("button", { name: /send me a code/i }));
 

@@ -22,12 +22,19 @@ jobs:
     # and a fork's branch can be called main too. Without the two checks below, opening
     # a pull request from a fork branch named main is enough to have this job check out
     # that fork's commit and run it next to the Cloudflare token.
+    # The ref check is for a hand-started run: without it, "Run workflow" on any branch
+    # deploys that branch's unreviewed code. A workflow_run always carries main here.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event != 'pull_request' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event != 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
+    # The Cloudflare token belongs in this environment's secrets, limited to main: a
+    # workflow pushed on another branch then cannot read it. Until it is moved there the
+    # repository secret of the same name still reaches this job.
+    environment: production
     steps:
       # This is the one job in the repository that runs with a credential, so it is the
       # one worth watching. The runner reports every outbound connection it makes; a
@@ -75,11 +82,11 @@ jobs:
             {
               echo "### Worker not deployed"
               echo
-              echo 'The repository has no `CLOUDFLARE_API_TOKEN`, so this change is merged but not live.'
+              echo 'The `production` environment has no `CLOUDFLARE_API_TOKEN`, so this change is merged but not live.'
               echo
               echo 'Create a token with **Workers Scripts: Edit**, then:'
               echo '```sh'
-              echo 'gh secret set CLOUDFLARE_API_TOKEN --repo unimatch-hiring/voice-lab'
+              echo 'gh secret set CLOUDFLARE_API_TOKEN --env production --repo unimatch-hiring/voice-lab'
               echo 'gh run rerun --repo unimatch-hiring/voice-lab --workflow "Deploy Worker"'
               echo '```'
               echo

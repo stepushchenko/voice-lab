@@ -17,6 +17,10 @@
  *
  * The real containment is elsewhere: the Worker hands out single-use ElevenLabs
  * tokens that expire in seconds, and it only answers a fixed origin list.
+ *
+ * A preview build keeps secrets in memory only. Every preview shares one origin, and the
+ * others run unreviewed code that could call `loadToken()` on whatever was saved there —
+ * an interviewer's key pasted into one pull request would be readable from all of them.
  */
 
 const DB_NAME = "voice-lab";
@@ -25,6 +29,9 @@ const STORE = "auth";
 const KEY_ID = "token-key";
 const BLOB_ID = "token-blob";
 const ADMIN_BLOB_ID = "admin-blob";
+
+const inMemoryOnly = () => import.meta.env.VITE_PREVIEW === "1";
+const memory = new Map<string, string>();
 
 interface StoredBlob {
   iv: number[];
@@ -69,6 +76,10 @@ async function getKey(db: IDBDatabase): Promise<CryptoKey> {
 }
 
 async function saveSecret(id: string, secret: string): Promise<void> {
+  if (inMemoryOnly()) {
+    memory.set(id, secret);
+    return;
+  }
   const db = await open();
   try {
     if (!secret) {
@@ -90,6 +101,7 @@ async function saveSecret(id: string, secret: string): Promise<void> {
 }
 
 async function loadSecret(id: string): Promise<string> {
+  if (inMemoryOnly()) return memory.get(id) ?? "";
   let db: IDBDatabase;
   try {
     db = await open();

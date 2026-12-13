@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import worker, { AddressGuard } from "./index.js";
-import { ALERT_THRESHOLD, CODES_PER_DAY, KEYS_PER_HOUR, MAX_TRIES } from "./guard.js";
+import { ALERT_THRESHOLD, CODES_PER_DAY, CODES_PER_DAY_PER_ADDRESS, KEYS_PER_HOUR, MAX_TRIES } from "./guard.js";
 
 const ORIGIN = "http://localhost:5173";
 
@@ -29,10 +29,14 @@ function fakeKv(initial = {}) {
   };
 }
 
+const IN_AN_HOUR = Date.now() + 3600_000;
+/** A stored key record that is still within its lifetime. */
+const live = (record = {}) => JSON.stringify({ expiresAt: IN_AN_HOUR, ...record });
+
 /** Two live interview keys, one per engine. */
 const LIVE_KEYS = {
-  "key:vibe_el": JSON.stringify({ engine: "elevenlabs" }),
-  "key:vibe_dg": JSON.stringify({ engine: "deepgram" }),
+  "key:vibe_el": live({ engine: "elevenlabs" }),
+  "key:vibe_dg": live({ engine: "deepgram" }),
 };
 
 /**
@@ -94,8 +98,8 @@ async function sha256(text) {
 }
 
 /** Puts an address on the list and gives it a live session; returns the header for it. */
-async function signIn(kv, email = "stas@unimatch.ai") {
-  await kv.put(`admin:${email}`, "U0STAS");
+async function signIn(kv, email = "admin@example.test") {
+  await kv.put(`admin:${email}`, "U0ADMIN");
   await kv.put(`sess2:${await sha256(SESSION)}`, email);
   return { "x-admin-session": SESSION };
 }
@@ -160,7 +164,7 @@ describe("asking for the agent socket", () => {
 
   it("accepts an interview key that is still in KV", async () => {
     stubElevenLabs();
-    const e = env({ KEYS: fakeKv({ "key:vibe_abc": JSON.stringify({ label: "cand" }) }) });
+    const e = env({ KEYS: fakeKv({ "key:vibe_abc": live({ label: "cand" }) }) });
     const r = await worker.fetch(req("/agent/token", { headers: { "x-vibe-token": "vibe_abc" } }), e);
     expect(r.status).toBe(200);
   });
@@ -403,7 +407,7 @@ describe("minting a Deepgram grant", () => {
 
   it("accepts a live issued key", async () => {
     stubDeepgram();
-    const e = dg({ KEYS: fakeKv({ "key:vibe_abc": JSON.stringify({ engine: "deepgram" }) }) });
+    const e = dg({ KEYS: fakeKv({ "key:vibe_abc": live({ engine: "deepgram" }) }) });
     const r = await worker.fetch(req("/deepgram-token", { headers: { "x-vibe-token": "vibe_abc" } }), e);
     expect(r.status).toBe(200);
   });
@@ -441,12 +445,12 @@ describe("choosing the engine", () => {
     worker.fetch(req("/engine", { headers: { "x-vibe-token": token } }), e);
 
   it("tells the page which engine its key is set to", async () => {
-    const e = env({ KEYS: fakeKv({ "key:vibe_dg": JSON.stringify({ engine: "deepgram" }) }) });
+    const e = env({ KEYS: fakeKv({ "key:vibe_dg": live({ engine: "deepgram" }) }) });
     expect(await (await engineFor("vibe_dg", e)).json()).toEqual({ engine: "deepgram" });
   });
 
   it("defaults to ElevenLabs for keys issued before the switch", async () => {
-    const e = env({ KEYS: fakeKv({ "key:vibe_old": JSON.stringify({ label: "x" }) }) });
+    const e = env({ KEYS: fakeKv({ "key:vibe_old": live({ label: "x" }) }) });
     expect((await (await engineFor("vibe_old", e)).json()).engine).toBe("elevenlabs");
   });
 
@@ -495,7 +499,7 @@ describe("choosing the engine", () => {
   });
 
   it("will not let a key holder switch its own engine: it takes an admin session", async () => {
-    const e = env({ KEYS: fakeKv({ "key:vibe_k": JSON.stringify({ expiresAt: Date.now() + 3600_000 }) }) });
+    const e = env({ KEYS: fakeKv({ "key:vibe_k": live({ expiresAt: Date.now() + 3600_000 }) }) });
     const r = await worker.fetch(
       req("/admin/keys/vibe_k", {
         method: "PATCH",
@@ -524,7 +528,7 @@ describe("issuing interview keys", () => {
 
     expect(issued.token).toMatch(/^vibe_[0-9a-f]{48}$/);
     expect(issued.label).toBe("Ivan");
-    expect(e.KEYS.ttls.get(`key:${issued.token}`)).toBe(4 * 3600);
+    expect(e.KEYS.ttls.get(`key2:${issued.id}`)).toBe(4 * 3600);
   });
 
   it("issues distinct keys, so one candidate's key never unlocks another's", async () => {
@@ -545,7 +549,7 @@ describe("issuing interview keys", () => {
       e,
     );
     const issued = await r.json();
-    const storedTtlMs = e.KEYS.ttls.get(`key:${issued.token}`) * 1000;
+    const storedTtlMs = e.KEYS.ttls.get(`key2:${issued.id}`) * 1000;
 
     expect(issued.expiresAt - issued.issuedAt).toBe(storedTtlMs);
   });
@@ -560,7 +564,7 @@ describe("issuing interview keys", () => {
   });
 
   it("refuses a candidate key trying to mint itself more keys", async () => {
-    const e = env({ KEYS: fakeKv({ "key:vibe_abc": "{}" }) });
+    const e = env({ KEYS: fakeKv({ "key:vibe_abc": live() }) });
     const r = await worker.fetch(
       req("/admin/keys", { headers: { "x-vibe-token": "vibe_abc", "x-admin-token": "vibe_abc" } }),
       e,
@@ -589,8 +593,8 @@ describe("listing and revoking", () => {
   it("lists issued keys newest first", async () => {
     const e = env({
       KEYS: fakeKv({
-        "key:vibe_old": JSON.stringify({ label: "old", issuedAt: 1 }),
-        "key:vibe_new": JSON.stringify({ label: "new", issuedAt: 2 }),
+        "key:vibe_old": live({ label: "old", issuedAt: 1 }),
+        "key:vibe_new": live({ label: "new", issuedAt: 2 }),
       }),
     });
     const r = await worker.fetch(
@@ -614,7 +618,7 @@ describe("listing and revoking", () => {
   });
 
   it("revokes the key its id names", async () => {
-    const e = env({ KEYS: fakeKv({ "key:vibe_abc": "{}", "key:vibe_other": "{}" }) });
+    const e = env({ KEYS: fakeKv({ "key:vibe_abc": live(), "key:vibe_other": live() }) });
     const r = await worker.fetch(
       req(`/admin/keys/${await sha256("vibe_abc")}`, { method: "DELETE", headers: await signIn(e.KEYS) }),
       e,
@@ -635,7 +639,7 @@ describe("listing and revoking", () => {
   });
 
   it("revoking removes the key, and the holder immediately loses access", async () => {
-    const e = env({ KEYS: fakeKv({ "key:vibe_abc": "{}" }) });
+    const e = env({ KEYS: fakeKv({ "key:vibe_abc": live() }) });
     await worker.fetch(
       req(`/admin/keys/${await sha256("vibe_abc")}`, { method: "DELETE", headers: await signIn(e.KEYS) }),
       e,
@@ -647,7 +651,7 @@ describe("listing and revoking", () => {
 });
 
 describe("signing in by code", () => {
-  const LISTED = "stas@unimatch.ai";
+  const LISTED = "admin@example.test";
 
   async function askFor(email, e, ctx) {
     return worker.fetch(req("/admin/signin", { body: { email } }), e, ctx);
@@ -656,7 +660,7 @@ describe("signing in by code", () => {
   it("answers an unlisted address exactly as it answers a listed one", async () => {
     stubSlack();
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
 
     const ctx = fakeCtx();
     const listed = await askFor(LISTED, e, ctx);
@@ -672,7 +676,7 @@ describe("signing in by code", () => {
     // 39ms against 102ms, measured — so any lookup before the reply discloses membership.
     stubSlack();
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
     const ctx = fakeCtx();
 
     // Reads are given real latency: an instant double resolves in microtasks and cannot
@@ -696,7 +700,7 @@ describe("signing in by code", () => {
   it("sends the code after the answer, never before it", async () => {
     const sent = stubSlack();
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
     const ctx = fakeCtx();
 
     await askFor(LISTED, e, ctx);
@@ -709,13 +713,26 @@ describe("signing in by code", () => {
   it("sends a code long enough that guessing it is hopeless", async () => {
     const sent = stubSlack();
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
     const ctx = fakeCtx();
 
     await askFor(LISTED, e, ctx);
     await ctx.settle();
 
     expect(sent[0].text).toMatch(/\b\d{8}\b/);
+  });
+
+  // A preview can draw a convincing copy of the sign-in form; the DM is where the real page is named.
+  it("says in the DM which page the code may be typed into", async () => {
+    const sent = stubSlack();
+    const e = env();
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
+    const ctx = fakeCtx();
+
+    await askFor(LISTED, e, ctx);
+    await ctx.settle();
+
+    expect(sent[0].text).toContain("only at https://unimatch-hiring.github.io/voice-lab/?admin");
   });
 
   async function signInFor(email, e) {
@@ -730,7 +747,7 @@ describe("signing in by code", () => {
 
   it("trades a correct code for a session", async () => {
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
 
     const { body } = await signInFor(LISTED, e);
     expect(body.session).toMatch(/^[0-9a-f]{48}$/);
@@ -744,7 +761,7 @@ describe("signing in by code", () => {
 
   it("spends the code on first use, so a second try with it fails", async () => {
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
     const { code } = await signInFor(LISTED, e);
 
     const again = await worker.fetch(req("/admin/verify", { body: { email: LISTED, code } }), e);
@@ -753,7 +770,7 @@ describe("signing in by code", () => {
 
   it("keeps no session token in the clear: the store is not a way in", async () => {
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
     const { body } = await signInFor(LISTED, e);
 
     expect(e.KEYS.store.has(`sess:${body.session}`)).toBe(false);
@@ -762,7 +779,7 @@ describe("signing in by code", () => {
 
   it("lets a session live four hours, not a whole day", async () => {
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
     const { body } = await signInFor(LISTED, e);
 
     expect(e.KEYS.ttls.get(`sess2:${await sha256(body.session)}`)).toBe(4 * 3600);
@@ -770,7 +787,7 @@ describe("signing in by code", () => {
 
   it("burns the code after five wrong guesses", async () => {
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
     const sent = stubSlack();
     const ctx = fakeCtx();
     await askFor(LISTED, e, ctx);
@@ -787,7 +804,7 @@ describe("signing in by code", () => {
 
   it("stops guessing when the rate limiter says to", async () => {
     const e = env({ VERIFY_LIMIT: { limit: async () => ({ success: false }) } });
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
 
     const r = await worker.fetch(req("/admin/verify", { body: { email: LISTED, code: "1" } }), e);
     expect(r.status).toBe(429);
@@ -795,17 +812,18 @@ describe("signing in by code", () => {
 
   it("locks out a live session the moment the person leaves the list", async () => {
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
     await e.KEYS.put("admin:second@example.com", "U0SECOND");
     const { body } = await signInFor(LISTED, e);
     const headers = { "x-admin-session": body.session };
 
     expect((await worker.fetch(req("/admin/keys", { method: "GET", headers }), e)).status).toBe(200);
 
+    await e.KEYS.put(`sess2:${await sha256("second-session")}`, "second@example.com");
     await worker.fetch(
       req(`/admin/people/${encodeURIComponent(LISTED)}`, {
         method: "DELETE",
-        headers: { "x-admin-token": "admin-secret" },
+        headers: { "x-admin-session": "second-session" },
       }),
       e,
     );
@@ -872,7 +890,7 @@ describe("limits on spending minutes", () => {
     stubElevenLabs();
     const e = env({
       TOKEN_KEY_LIMIT: fakeLimiter(1),
-      KEYS: fakeKv({ ...LIVE_KEYS, "key:vibe_two": JSON.stringify({ engine: "elevenlabs" }) }),
+      KEYS: fakeKv({ ...LIVE_KEYS, "key:vibe_two": live({ engine: "elevenlabs" }) }),
     });
     const mint = (token) => worker.fetch(req("/agent/token", { headers: { "x-vibe-token": token } }), e);
     expect((await mint("vibe_el")).status).toBe(200);
@@ -929,13 +947,13 @@ describe("a key reaches only its own engine", () => {
 });
 
 describe("counting sign-in attempts", () => {
-  const LISTED = "stas@unimatch.ai";
+  const LISTED = "admin@example.test";
   const OTHER_ADMIN = "U0OTHER";
 
   async function listed() {
     const e = env();
-    await e.KEYS.put(`admin:${LISTED}`, "U0STAS");
-    await e.KEYS.put("admin:other@unimatch.ai", OTHER_ADMIN);
+    await e.KEYS.put(`admin:${LISTED}`, "U0ADMIN");
+    await e.KEYS.put("admin:other@example.test", OTHER_ADMIN);
     return e;
   }
 
@@ -1028,7 +1046,7 @@ describe("counting sign-in attempts", () => {
       expect(alerts(sent), "at the threshold, not yet").toHaveLength(0);
 
       for (let i = 0; i < 15; i++) await verify(e, "12345678");
-      expect(alerts(sent).map((m) => m.channel).sort()).toEqual([OTHER_ADMIN, "U0STAS"].sort());
+      expect(alerts(sent).map((m) => m.channel).sort()).toEqual([OTHER_ADMIN, "U0ADMIN"].sort());
 
       vi.setSystemTime(Date.UTC(2026, 0, 1, 0, 11));
       for (let i = 0; i <= ALERT_THRESHOLD; i++) await verify(e, "12345678");
@@ -1052,6 +1070,84 @@ describe("counting sign-in attempts", () => {
       await worker.fetch(req("/admin/verify", { body: { email: "nobody@x.test", code: "1" } }), e);
     }
     expect(e.GUARD.objects.get("nobody@x.test").store.get("failures")).toBeUndefined();
+  });
+
+  /** Like requestCode above, from a given address. */
+  async function requestCodeFrom(ip, e, sent, email = LISTED) {
+    const ctx = fakeCtx();
+    const before = sent.length;
+    await worker.fetch(req("/admin/signin", { body: { email }, ip }), e, ctx);
+    await ctx.settle();
+    return sent.slice(before).find((m) => /\d{8}/.test(m.text))?.text.match(/\d{8}/)[0];
+  }
+
+  it("lets a stranger who spends a day of codes from one IP leave the admin's own codes alone", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const e = await listed();
+      const sent = stubSlack();
+      for (let i = 0; i < CODES_PER_DAY + 2; i++) {
+        vi.setSystemTime(Date.UTC(2026, 0, 1) + i * 16 * 60_000);
+        await requestCodeFrom("198.51.100.9", e, sent);
+      }
+      expect(await requestCodeFrom("198.51.100.9", e, sent), "the stranger's IP is spent").toBeUndefined();
+
+      expect(await requestCodeFrom("203.0.113.7", e, sent), "the admin's IP still gets one").toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still stops at a daily ceiling per address across many IPs", async () => {
+    const e = await listed();
+    const sent = stubSlack();
+    let issued = 0;
+    for (let i = 0; i < CODES_PER_DAY_PER_ADDRESS + 3; i++) {
+      if (await requestCodeFrom(`198.51.100.${i + 1}`, e, sent)) issued++;
+    }
+    expect(issued).toBe(CODES_PER_DAY_PER_ADDRESS);
+  });
+
+  it("raises one alert per window even when several addresses are under attack", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.UTC(2026, 0, 1));
+      const e = await listed();
+      const sent = stubSlack();
+      for (const email of [LISTED, "other@example.test"]) {
+        await requestCodeFrom("203.0.113.7", e, sent, email);
+        for (let i = 0; i <= ALERT_THRESHOLD; i++) {
+          await worker.fetch(req("/admin/verify", { body: { email, code: "12345678" } }), e);
+        }
+      }
+      expect(alerts(sent), "one DM per admin, not one per admin per address").toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends the alert to the alert channel instead of every admin's DMs when one is set", async () => {
+    const e = await listed();
+    e.SLACK_ALERT_CHANNEL = "C0ALERTS";
+    const sent = stubSlack();
+    await requestCode(e, sent);
+    for (let i = 0; i <= ALERT_THRESHOLD; i++) await verify(e, "12345678");
+
+    expect(alerts(sent).map((m) => m.channel)).toEqual(["C0ALERTS"]);
+  });
+
+  it("names the address in its logs only by a hash", async () => {
+    const e = await listed();
+    const sent = stubSlack();
+    await requestCode(e, sent);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await verify(e, "12345678");
+    await worker.fetch(req("/admin/verify", { body: { email: "typed-by-anyone@example.test", code: "1" } }), e);
+
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(logged).not.toContain(LISTED);
+    expect(logged).not.toContain("typed-by-anyone");
   });
 });
 
@@ -1158,7 +1254,7 @@ describe("limits on issuing keys", () => {
     const headers = await signIn(e.KEYS);
     for (let i = 0; i <= KEYS_PER_HOUR; i++) await issue(headers, e);
 
-    expect([...e.KEYS.store.keys()].filter((k) => k.startsWith("key:"))).toHaveLength(KEYS_PER_HOUR);
+    expect([...e.KEYS.store.keys()].filter((k) => k.startsWith("key2:"))).toHaveLength(KEYS_PER_HOUR);
   });
 
   it("counts each admin apart", async () => {
@@ -1183,6 +1279,50 @@ describe("limits on issuing keys", () => {
   });
 });
 
+describe("the bootstrap password", () => {
+  const BOOTSTRAP = { "x-admin-token": "admin-secret" };
+  const people = (method, e, body) => worker.fetch(req("/admin/people", { method, headers: BOOTSTRAP, body }), e);
+
+  it("seeds the allowlist while it is empty", async () => {
+    const e = env();
+    const r = await people("POST", e, { email: "first@example.test", slack: "U0FIRST1" });
+
+    expect(r.status).toBe(200);
+    expect(await e.KEYS.get("admin:first@example.test")).toBe("U0FIRST1");
+  });
+
+  it("cannot add anyone once the list has someone on it", async () => {
+    const e = env();
+    await e.KEYS.put("admin:first@example.test", "U0FIRST1");
+
+    const r = await people("POST", e, { email: "intruder@example.test", slack: "U0INTRUDE" });
+
+    expect(r.status).toBe(401);
+    expect(await e.KEYS.get("admin:intruder@example.test")).toBeNull();
+  });
+
+  it("cannot read the list once it has someone on it", async () => {
+    const e = env();
+    await e.KEYS.put("admin:first@example.test", "U0FIRST1");
+
+    expect((await people("GET", e)).status).toBe(401);
+  });
+
+  it("cannot remove anyone from the list", async () => {
+    const e = env();
+    await e.KEYS.put("admin:first@example.test", "U0FIRST1");
+    await e.KEYS.put("admin:second@example.test", "U0SECOND");
+
+    const r = await worker.fetch(
+      req("/admin/people/second%40example.test", { method: "DELETE", headers: BOOTSTRAP }),
+      e,
+    );
+
+    expect(r.status).toBe(401);
+    expect(await e.KEYS.get("admin:second@example.test")).toBe("U0SECOND");
+  });
+});
+
 describe("removing admins", () => {
   const remove = (email, headers, e) =>
     worker.fetch(req(`/admin/people/${encodeURIComponent(email)}`, { method: "DELETE", headers }), e);
@@ -1195,13 +1335,13 @@ describe("removing admins", () => {
     expect((await remove("me@example.com", headers, e)).status).toBe(409);
   });
 
-  it("will not remove the last admin, even with the bootstrap password", async () => {
+  it("will not remove the last admin", async () => {
     const e = env();
-    await e.KEYS.put("admin:only@example.com", "U0ONLY");
+    const headers = await signIn(e.KEYS, "me@example.com");
+    await e.KEYS.put("admin:other@example.com", "U0OTHER");
+    await remove("other@example.com", headers, e);
 
-    const r = await remove("only@example.com", { "x-admin-token": "admin-secret" }, e);
-
-    expect(r.status).toBe(409);
+    expect((await remove("me@example.com", headers, e)).status).toBe(409);
   });
 
   it("keeps the last admin on the list when refused", async () => {
@@ -1218,5 +1358,127 @@ describe("removing admins", () => {
     await e.KEYS.put("admin:other@example.com", "U0OTHER");
 
     expect((await remove("other@example.com", headers, e)).status).toBe(200);
+  });
+});
+
+describe("the deployed origin list", () => {
+  const toml = readFileSync(`${process.cwd()}/worker/wrangler.toml`, "utf8");
+  const listed = (name) => toml.match(new RegExp(`^${name} = "(.*)"$`, "m"))[1];
+  const deployed = (over = {}) =>
+    env({ ALLOWED_ORIGINS: listed("ALLOWED_ORIGINS"), PREVIEW_ORIGINS: listed("PREVIEW_ORIGINS"), ...over });
+  const LOCAL = ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173", "http://127.0.0.1:4173"];
+
+  it.each(LOCAL)("keeps %s away from the admin API, even with a live session", async (origin) => {
+    const e = deployed();
+    const r = await worker.fetch(req("/admin/keys", { method: "GET", origin, headers: await signIn(e.KEYS) }), e);
+    expect(r.status).toBe(403);
+  });
+
+  it.each(LOCAL)("still lets %s ask for the agent socket with an interview key", async (origin) => {
+    stubElevenLabs();
+    const r = await worker.fetch(req("/agent/token", { origin, headers: { "x-vibe-token": "vibe_el" } }), deployed());
+    expect(r.status).toBe(200);
+  });
+
+  it.each(["/agent/token", "/agent/ws", "/engine", "/deepgram-token"])(
+    "confirms the preflight for a local dev server on %s",
+    async (path) => {
+      const r = await worker.fetch(req(path, { method: "OPTIONS", origin: "http://localhost:5173" }), deployed());
+      expect(r.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+    },
+  );
+
+  it("refuses a local dev server's preflight for the admin API", async () => {
+    const r = await worker.fetch(req("/admin/verify", { method: "OPTIONS", origin: "http://localhost:5173" }), deployed());
+    expect(r.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  it("leaves the admin API working on the published site", async () => {
+    const e = deployed();
+    const r = await worker.fetch(
+      req("/admin/keys", { method: "GET", origin: "https://unimatch-hiring.github.io", headers: await signIn(e.KEYS) }),
+      e,
+    );
+    expect(r.status).toBe(200);
+  });
+});
+
+describe("how interview keys are stored", () => {
+  const mint = async (e, body = {}) =>
+    (await worker.fetch(req("/admin/keys", { headers: await signIn(e.KEYS), body }), e)).json();
+  const engineFor = (token, e) => worker.fetch(req("/engine", { headers: { "x-vibe-token": token } }), e);
+
+  it("never writes the key itself into KV, neither as a name nor in a record", async () => {
+    const e = env({ KEYS: fakeKv() });
+    const { token } = await mint(e);
+
+    expect([...e.KEYS.store.keys()].some((name) => name.includes(token))).toBe(false);
+    expect([...e.KEYS.store.values()].some((value) => value.includes(token))).toBe(false);
+    expect((await engineFor(token, e)).status, "and the key still works").toBe(200);
+  });
+
+  it("refuses a key past its expiry while KV still holds it", async () => {
+    const e = env({ KEYS: fakeKv() });
+    const { token } = await mint(e);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 4 * 3600_000 + 1000);
+      expect((await engineFor(token, e)).status).toBe(401);
+      const socket = await worker.fetch(req("/agent/token", { headers: { "x-vibe-token": token } }), e);
+      expect(socket.status).toBe(401);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a key issued before the switch once its stored expiry has passed", async () => {
+    const e = env({ KEYS: fakeKv({ "key:vibe_late": live({ expiresAt: Date.now() - 1000 }) }) });
+    expect((await engineFor("vibe_late", e)).status).toBe(401);
+  });
+
+  it("refuses a record that carries no expiry at all", async () => {
+    const e = env({ KEYS: fakeKv({ "key:vibe_forever": JSON.stringify({ engine: "elevenlabs" }) }) });
+    expect((await engineFor("vibe_forever", e)).status).toBe(401);
+  });
+
+  it("keeps honouring keys issued before the switch, so no live interview breaks", async () => {
+    const e = env({ KEYS: fakeKv({ "key:vibe_issued_earlier": live({ engine: "deepgram" }) }) });
+    expect(await (await engineFor("vibe_issued_earlier", e)).json()).toEqual({ engine: "deepgram" });
+  });
+
+  it("lists old and new keys together, each under the id the admin API names it by", async () => {
+    const e = env({ KEYS: fakeKv({ "key:vibe_issued_earlier": live({ label: "old", issuedAt: 1 }) }) });
+    const fresh = await mint(e, { label: "new" });
+
+    const r = await worker.fetch(req("/admin/keys", { method: "GET", headers: await signIn(e.KEYS) }), e);
+    const { keys } = await r.json();
+
+    expect(keys.map((k) => [k.label, k.id])).toEqual([
+      ["new", fresh.id],
+      ["old", await sha256("vibe_issued_earlier")],
+    ]);
+    expect(keys[0].hint).toBe(fresh.hint);
+  });
+
+  it("revokes a new key by its id", async () => {
+    const e = env({ KEYS: fakeKv() });
+    const { token, id } = await mint(e);
+
+    const r = await worker.fetch(req(`/admin/keys/${id}`, { method: "DELETE", headers: await signIn(e.KEYS) }), e);
+
+    expect(r.status).toBe(200);
+    expect((await engineFor(token, e)).status).toBe(401);
+  });
+
+  it("switches a new key's engine by its id", async () => {
+    const e = env({ KEYS: fakeKv() });
+    const { token, id } = await mint(e, { engine: "elevenlabs" });
+
+    await worker.fetch(
+      req(`/admin/keys/${id}`, { method: "PATCH", headers: await signIn(e.KEYS), body: { engine: "deepgram" } }),
+      e,
+    );
+
+    expect(await (await engineFor(token, e)).json()).toEqual({ engine: "deepgram" });
   });
 });

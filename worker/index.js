@@ -5,13 +5,14 @@ import {
 import { guard } from "./guard.js";
 import { LLM_PATHS, MAX_BUDGET_USD, budgetUsdOf, handleLlm, parseBudget, spentUsd } from "./llm.js";
 import { AGENT_SOCKET_PATH, agentConfigMissing, handleAgentSocket, issueTicket, socketUrl } from "./agent.js";
+import { keyHint, keyName, keyNameById, liveKey, storedKeys } from "./keys.js";
 
 export { AddressGuard } from "./guard.js";
 export { LlmBudget } from "./llm.js";
 
 /**
  * ALLOWED_ORIGINS is a comma-separated list in an environment variable, e.g.:
- *   "https://unimatch-hiring.github.io,http://localhost:5173"
+ *   "https://unimatch-hiring.github.io"
  * PREVIEW_ORIGINS is where pull request previews are served. Their code is unreviewed,
  * so they get the candidate's endpoints and nothing under /admin/. An Origin header is
  * trivial to forge outside a browser; this only keeps a preview page from driving the
@@ -101,49 +102,25 @@ const DEFAULT_ENGINE = "elevenlabs";
 
 const engineOf = (value) => (ENGINES.includes(value) ? value : DEFAULT_ENGINE);
 
-/**
- * The engine an interview key alive in KV is set to, or null for a stranger. Every key
- * carries an expiry; there is no permanent one.
- */
+/** The engine a live interview key is set to, or null for a stranger. */
 async function caller(token, env) {
-  if (!token || !env.KEYS) return null;
-  const raw = await env.KEYS.get(`key:${token}`);
-  if (raw === null) return null;
-  const stored = JSON.parse(raw);
-  return { engine: engineOf(stored.engine) };
+  const live = await liveKey(token, env);
+  return live && { engine: engineOf(live.record.engine) };
 }
 
 /** Which engine each paid endpoint spends, so a key only reaches the one it is set to. */
 const ENDPOINT_ENGINE = { "/agent/token": "elevenlabs", "/deepgram-token": "deepgram" };
 
 /**
- * The shared password, kept for one job only: seeding the allowlist when it is empty,
- * and getting back in if Slack is down. It cannot mint interview keys — otherwise this
- * one static string, which never expires and names nobody, would still be the real
- * credential and the sign-in below would be decoration.
+ * The shared password, kept for one job only: seeding the allowlist while it is empty.
+ * Once anyone is on it, the password is dead — otherwise one static string that never
+ * expires could rewrite the list and put its holder's own Slack account on it. It never
+ * mints interview keys.
  */
-function bootstrapAllowed(req, env) {
-  return Boolean(env.ADMIN_TOKEN) && secretEquals(req.headers.get("x-admin-token") ?? "", env.ADMIN_TOKEN);
-}
-
-/**
- * What the list shows instead of the key: enough to tell two apart on screen, not enough
- * to use. A list readable by anyone holding a session would otherwise hand out every live key.
- */
-function keyHint(token) {
-  const prefix = token.startsWith("vibe_") ? "vibe_" : "";
-  const body = token.slice(prefix.length);
-  if (body.length <= 8) return `${prefix}…`;
-  return `${prefix}${body.slice(0, 4)}…${body.slice(-4)}`;
-}
-
-/** The KV name of the key whose id this is, or null. Keys are few and short-lived, so a scan will do. */
-async function keyNameById(id, env) {
-  const { keys } = await env.KEYS.list({ prefix: "key:" });
-  for (const { name } of keys) {
-    if ((await sha256(name.slice("key:".length))) === id) return name;
-  }
-  return null;
+async function bootstrapAllowed(req, env) {
+  if (!env.ADMIN_TOKEN || !secretEquals(req.headers.get("x-admin-token") ?? "", env.ADMIN_TOKEN)) return false;
+  const { keys } = await env.KEYS.list({ prefix: "admin:" });
+  return keys.length === 0;
 }
 
 async function issueInterviewKey(req, env, json, who) {
@@ -165,12 +142,14 @@ async function issueInterviewKey(req, env, json, who) {
   // what expiresAt has to describe. Otherwise the page calls a key expired while the
   // Worker still honours it.
   const ttlSeconds = Math.max(MIN_TTL_SECONDS, Math.round(hours * 3600));
-  const record = { label, engine, budgetUsd, issuedAt, expiresAt: issuedAt + ttlSeconds * 1000 };
+  const hint = keyHint(token);
+  const record = { label, engine, budgetUsd, hint, issuedAt, expiresAt: issuedAt + ttlSeconds * 1000 };
+  const id = await sha256(token);
 
-  await env.KEYS.put(`key:${token}`, JSON.stringify(record), { expirationTtl: ttlSeconds });
+  await env.KEYS.put(keyName(id), JSON.stringify(record), { expirationTtl: ttlSeconds });
 
   // The only time the full key leaves the Worker: it has to reach the candidate.
-  return json({ token, id: await sha256(token), hint: keyHint(token), ...record });
+  return json({ token, id, ...record });
 }
 
 /**
@@ -203,19 +182,16 @@ async function revokeKey(id, env, json) {
 }
 
 async function listInterviewKeys(env, json) {
-  const { keys } = await env.KEYS.list({ prefix: "key:" });
   const entries = await Promise.all(
-    keys.map(async ({ name }) => {
+    (await storedKeys(env)).map(async ({ name, id, hint }) => {
       const raw = await env.KEYS.get(name);
       const stored = raw ? JSON.parse(raw) : {};
       // Defaults rather than a spread of whatever is stored: a record written by an older
       // version, or a hand-made KV entry, otherwise reaches the page without expiresAt and
       // renders as "NaNm left".
-      const token = name.slice("key:".length);
-      const id = await sha256(token);
       return {
         id,
-        hint: keyHint(token),
+        hint: hint ?? stored.hint ?? "…",
         label: stored.label ?? "",
         engine: engineOf(stored.engine),
         issuedAt: stored.issuedAt ?? 0,
@@ -276,8 +252,8 @@ export default {
       if (!env.KEYS) return json({ error: "not found" }, 404);
       const signedIn = await sessionEmail(req, env);
       // Minting keys spends our ElevenLabs quota, so it takes a named person who passed
-      // a code. The allowlist itself also answers to the bootstrap password.
-      const who = signedIn ?? (path.startsWith("/admin/people") && bootstrapAllowed(req, env)
+      // a code. An empty allowlist also answers to the bootstrap password, to seed it.
+      const who = signedIn ?? (path.startsWith("/admin/people") && (await bootstrapAllowed(req, env))
         ? "bootstrap"
         : null);
       if (!who) return refuse("admin_unauthorized", 401, "nope");

@@ -4,7 +4,8 @@
  * budget: each call reserves its worst case up front and gets back what OpenRouter did not bill.
  */
 
-import { clientIp, sha256, withinLimit } from "./signin.js";
+import { clientIp, withinLimit } from "./signin.js";
+import { liveKey } from "./keys.js";
 
 export const LLM_PATHS = ["/llm/v1/chat/completions", "/llm/v1/models"];
 
@@ -211,13 +212,9 @@ export async function handleLlm(req, env, ctx, { path, json, refuse }) {
     return refused("llm_ip_rate_limited", 429, "too many requests", "rate_limit_error");
   }
   const token = presentedToken(req);
-  const raw = token && env.KEYS ? await env.KEYS.get(`key:${token}`) : null;
-  const record = raw === null ? null : JSON.parse(raw);
-  // KV drops an expired key on its own, but not to the second.
-  if (!record || (record.expiresAt && record.expiresAt <= Date.now())) {
-    return refused("llm_key_invalid", 401, "invalid interview key", "authentication_error");
-  }
-  const tokenHash = await sha256(token);
+  const live = await liveKey(token, env);
+  if (!live) return refused("llm_key_invalid", 401, "invalid interview key", "authentication_error");
+  const { id: tokenHash, record } = live;
   if (!(await withinLimit(env.LLM_LIMIT, `key:${tokenHash}`))) {
     return refused("llm_key_rate_limited", 429, "too many requests", "rate_limit_error");
   }

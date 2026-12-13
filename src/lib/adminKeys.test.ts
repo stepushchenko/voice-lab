@@ -74,17 +74,17 @@ describe("admin client", () => {
 describe("sign-in by code", () => {
   it("asks for the code by email, so nothing has to be typed from another screen", async () => {
     const fetchImpl = okJson({ ok: true });
-    await requestCode(URL_BASE, "someone@unimatch.ai", fetchImpl);
+    await requestCode(URL_BASE, "someone@example.test", fetchImpl);
 
     expect(fetchImpl.mock.calls[0][0]).toBe(`${URL_BASE}/admin/signin`);
     expect(JSON.parse(String(fetchImpl.mock.calls[0][1]?.body))).toEqual({
-      email: "someone@unimatch.ai",
+      email: "someone@example.test",
     });
   });
 
   it("returns the session the worker minted", async () => {
-    const fetchImpl = okJson({ session: "sess-1", email: "someone@unimatch.ai" });
-    await expect(verifyCode(URL_BASE, "someone@unimatch.ai", "123456", fetchImpl)).resolves.toBe(
+    const fetchImpl = okJson({ session: "sess-1", email: "someone@example.test" });
+    await expect(verifyCode(URL_BASE, "someone@example.test", "123456", fetchImpl)).resolves.toBe(
       "sess-1",
     );
   });
@@ -92,12 +92,12 @@ describe("sign-in by code", () => {
   it("tells a wrong code apart from a broken worker", async () => {
     const rejected = vi.fn<typeof fetch>(async () => new Response("{}", { status: 401 }));
     await expect(
-      verifyCode(URL_BASE, "someone@unimatch.ai", "000000", rejected),
+      verifyCode(URL_BASE, "someone@example.test", "000000", rejected),
     ).rejects.toBeInstanceOf(AdminUnauthorized);
 
     const broken = vi.fn<typeof fetch>(async () => new Response("{}", { status: 500 }));
     await expect(
-      verifyCode(URL_BASE, "someone@unimatch.ai", "000000", broken),
+      verifyCode(URL_BASE, "someone@example.test", "000000", broken),
     ).rejects.not.toBeInstanceOf(AdminUnauthorized);
   });
 });

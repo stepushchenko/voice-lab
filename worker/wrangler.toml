@@ -13,13 +13,13 @@ head_sampling_rate = 1
 [vars]
 # The ElevenLabs agent id is a secret (ELEVENLABS_AGENT_ID), not a var: the conversation
 # runs through /agent/ws, and the id must not sit in this public repository. See agent.js.
-# Who may call the Worker from a browser: the deployed frontend on GitHub Pages
-# plus local development. Only this list reaches /admin/. The candidate's endpoints
-# also answer PREVIEW_ORIGINS, http://localhost and http://127.0.0.1 on any port, and
-# calls without an Origin (a candidate's own backend) — the interview key guards those. Origins include the scheme and no trailing slash.
-# :5173 is the dev server, :4173 is `vite preview`, where the production build is
-# checked before deploying — without the second port that check is impossible.
-ALLOWED_ORIGINS = "https://unimatch-hiring.github.io,http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173"
+# Who may call the Worker from a browser with access to /admin/: the deployed frontend on
+# GitHub Pages only. Not localhost: a candidate's code run on the same port would read an
+# admin session left in that origin's IndexedDB. The candidate's endpoints also answer
+# PREVIEW_ORIGINS, http://localhost and http://127.0.0.1 on any port (LOCAL_DEV in
+# index.js), and calls without an Origin (a candidate's own backend) — the interview key
+# guards those. Origins include the scheme and no trailing slash.
+ALLOWED_ORIGINS = "https://unimatch-hiring.github.io"
 # Pull request previews, built from unreviewed code and served from another account's
 # Pages so they share no storage with the admin page. They reach the candidate's
 # endpoints only, never /admin/.

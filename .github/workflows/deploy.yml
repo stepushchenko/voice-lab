@@ -21,12 +21,14 @@ jobs:
   build:
     # A failed CI run still reports "completed", so the conclusion has to be checked.
     # Same reasoning as the Worker deploy: `branches: [main]` filters the triggering
-    # run's branch, and a fork's branch can be named main.
+    # run's branch, and a fork's branch can be named main; a hand-started run has to be
+    # on main too, or "Run workflow" publishes any branch as the live site.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event != 'pull_request' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event != 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     steps:
       # This job builds the code, so it is the one worth watching even though the

@@ -7,7 +7,7 @@ const ORIGIN = "http://localhost:5173";
 const AGENT_ID = "agent_test";
 
 function env(over = {}) {
-  const keys = new Map([["key:vibe_el", JSON.stringify({ engine: "elevenlabs" })]]);
+  const keys = new Map([["key:vibe_el", JSON.stringify({ engine: "elevenlabs", expiresAt: Date.now() + 3600_000 })]]);
   return {
     ALLOWED_ORIGINS: ORIGIN,
     ELEVENLABS_AGENT_ID: AGENT_ID,

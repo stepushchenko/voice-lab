@@ -26,7 +26,7 @@ hand that quota to every visitor.
 
 To switch the deployed site into live mode, paste the token into the field on the page. It
 is kept in IndexedDB, encrypted under a non-extractable key, so it survives a reload without
-a rebuild. For local runs a build-time variable also works:
+a rebuild. A preview keeps it in memory only and asks again after a reload. For local runs a build-time variable also works:
 
 ```sh
 VITE_VIBE_TOKEN=<token> npm run dev

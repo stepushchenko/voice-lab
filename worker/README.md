@@ -62,12 +62,17 @@ All four need `x-admin-session` — a session from the sign-in below. A key hand
 candidate never opens them; otherwise the candidate could issue more.
 
 With Slack down nobody can sign in to issue one; a key can still be written straight into
-KV by someone holding Cloudflare credentials, with an explicit lifetime:
+KV by someone holding Cloudflare credentials, with an explicit lifetime. A key is stored
+under its SHA-256, never under itself, and a record without a future `expiresAt` is refused:
 
 ```sh
-wrangler kv key put --binding KEYS --remote --ttl 14400 "key:vibe_<random>" \
+key="vibe_$(openssl rand -hex 24)"
+wrangler kv key put --binding KEYS --remote --ttl 14400 "key2:$(printf %s "$key" | shasum -a 256 | cut -d' ' -f1)" \
   '{"label":"ops","engine":"elevenlabs","issuedAt":<ms>,"expiresAt":<ms + 4h>}'
 ```
+
+Keys issued before the switch to hashed names sit under `key:<key>`; they are still read
+there until they expire (a day at most), and that fallback can go after.
 
 ## Signing in
 
@@ -89,18 +94,22 @@ code is sent; the address only names them. Adding somebody is a write, not a dep
 removing them ends their live sessions at once — every request re-checks the list.
 
 The code is eight digits, single use, dead after ten minutes or five wrong tries. One
-address gets at most three codes per 15 minutes and ten per day. The code and its tries
+address gets at most three codes per 15 minutes and ten per day from one IP, and thirty a
+day from all IPs together — so a stranger who knows an admin's address spends only their
+own allowance, not the admin's. The DM names the only page the code may be typed into. The code and its tries
 live in a Durable Object per address (`AddressGuard`, `guard.js`), which counts atomically,
 so twenty parallel guesses spend twenty tries, not one. Neither the code nor the session
 is stored in the clear, and both answers to `/admin/signin` are identical, DM included:
 it is sent after the response so the two do not differ by a stopwatch either.
 
 More than ten wrong codes, or more than ten code requests, for one address within ten
-minutes DMs every admin on the list, at most once per ten minutes per address. Every
-failed guess is also a `console.warn` (`signin verify failed`) in `wrangler tail`.
+minutes raises an alert, at most one per ten minutes across all addresses. It goes to the
+Slack channel in `SLACK_ALERT_CHANNEL` (a channel ID; the bot must be a member) when that
+is set, otherwise to every admin's DMs. Every failed guess is also a `console.warn`
+(`signin verify failed`) in `wrangler tail`, naming the address by a short hash only.
 
-`ADMIN_TOKEN` survives for one job — seeding the allowlist and getting back in if Slack is
-down. It cannot mint interview keys. Value in Vault, `secret/t-ai/shared/voice-poc`, field
+`ADMIN_TOKEN` survives for one job — seeding the allowlist while it is empty. Once anyone
+is on the list it opens nothing, and it never mints interview keys. Value in Vault, `secret/t-ai/shared/voice-poc`, field
 `VOICE_LAB_ADMIN_TOKEN`; to rotate, write to Vault first, then `wrangler secret put
 ADMIN_TOKEN`.
 
@@ -253,7 +262,7 @@ DEEPGRAM_API_KEY=...
 OPENROUTER_API_KEY=...
 ```
 
-A key for local runs goes into the local KV:
-`wrangler kv key put --binding KEYS --local "key:vibe_dev" '{"engine":"deepgram","expiresAt":<ms>}'`.
+A key for local runs goes into the local KV, under its SHA-256:
+`wrangler kv key put --binding KEYS --local "key2:$(printf %s vibe_dev | shasum -a 256 | cut -d' ' -f1)" '{"engine":"deepgram","expiresAt":<ms>}'`.
 
 `wrangler dev` → http://localhost:8787
