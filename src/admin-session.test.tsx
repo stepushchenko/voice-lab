@@ -72,7 +72,7 @@ describe("the key list", () => {
       worker(() => Response.json({
         keys: [talking
           ? { ...LISTED, lastActivityAt: Date.now(), lastActivityKind: "elevenlabs", conversationEngine: "elevenlabs" }
-          : { ...LISTED, lastActivityAt: Date.now() - 2 * 60_000, lastActivityKind: "elevenlabs", conversationEngine: null }],
+          : { ...LISTED, lastActivityAt: Date.now() - 150_000, lastActivityKind: "elevenlabs", conversationEngine: null }],
       }));
       render(<Admin />);
       expect(await screen.findByText("in a conversation now · ElevenLabs")).toBeTruthy();
