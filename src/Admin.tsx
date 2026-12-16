@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AdminUnauthorized,
   createAdminClient,
+  formatActivity,
   formatRemaining,
   formatUsage,
   nearAnyBudget,
@@ -300,6 +301,7 @@ export function Admin() {
                   <span className="admin-spend" data-near={nearAnyBudget(k)}>
                     {formatUsage(k)}
                   </span>
+                  <span className="admin-activity">{formatActivity(k, now)}</span>
                   <span className="admin-engine" data-engine={k.engine}>
                     {ENGINE_LABEL[k.engine]}
                   </span>

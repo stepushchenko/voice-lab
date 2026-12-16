@@ -147,9 +147,9 @@ export function voiceSession(env, ctx, key, engine) {
   // One after another, so a late report cannot land before the end; each carries the engine
   // and start, so the meter can recreate the session if it was dropped.
   let queue = Promise.resolve();
-  const send = (fields) => {
+  const send = (fields, extra = {}) => {
     const sent = queue.then(() =>
-      meter(env, key.id, "voice", { session: { id, engine, startedAt, ...fields }, expiresAt: key.record.expiresAt }));
+      meter(env, key.id, "voice", { session: { id, engine, startedAt, ...fields }, expiresAt: key.record.expiresAt, ...extra }));
     queue = sent.catch(() => {});
     return sent;
   };
@@ -182,7 +182,7 @@ export function voiceSession(env, ctx, key, engine) {
       conversationId = providerId;
       write({ conversationId });
     },
-    seen: () => (ended ? Promise.resolve() : send({ lastSeenAt: Date.now() })),
+    seen: () => (ended ? Promise.resolve() : send({ lastSeenAt: Date.now() }, { activity: engine })),
     end() {
       if (ended) return;
       ended = true;
@@ -215,13 +215,14 @@ const billable = (s, env, now) =>
   !(s.billRetryAt > now) && env.ELEVENLABS_API_KEY;
 
 /**
- * { voiceMinutes, voiceUsd, deepgramUsd } for a key, both engines in the first two. A session
+ * { voiceMinutes, voiceUsd, deepgramUsd, ... } for a key, both engines in the first two, plus its
+ * last activity (activity.js) and the engine of a conversation running now. A session
  * without a bill yet is estimated at the list price per minute; bills are kept once fetched,
  * and a lookup that brought none is not repeated for BILL_RETRY_MS. Throws when the meter cannot be read.
  */
 export async function voiceUsage(env, keyId) {
   if (!env.LLM_BUDGET) throw new Error("LLM_BUDGET is not bound");
-  const { voice = [], voiceClosed: closed = NOTHING_CLOSED } = await meter(env, keyId, "read");
+  const { voice = [], voiceClosed: closed = NOTHING_CLOSED, activity } = await meter(env, keyId, "read");
   const now = Date.now();
   const sessions = await Promise.all(voice.map(async (s) => {
     if (!billable(s, env, now)) return s;
@@ -236,6 +237,9 @@ export async function voiceUsage(env, keyId) {
     voiceMinutes: Math.round(ms / 6_000) / 10,
     voiceUsd: roundUsd(closed.usd + sessions.reduce((sum, s) => sum + usdOf(s), 0)),
     deepgramUsd: roundUsd(closed.deepgramUsd + cappedUsd(sessions)),
+    lastActivityAt: activity?.at ?? null,
+    lastActivityKind: activity?.kind ?? null,
+    conversationEngine: openSessions(sessions, now)[0]?.engine ?? null,
   };
 }
 

@@ -7,6 +7,7 @@
  */
 
 import type { Engine } from "./pipeline/session";
+import { ENGINE_LABEL } from "./engine";
 
 /** A key as the list shows it: the key itself never comes back after it is issued. */
 export interface InterviewKey {
@@ -29,7 +30,14 @@ export interface InterviewKey {
   voiceBudgetUsd?: number;
   /** The Worker could not read the key's voice meter. */
   voiceUnavailable?: boolean;
+  /** Last LLM call, ticket or conversation recheck, kept to within 30 seconds; null when never used. */
+  lastActivityAt?: number | null;
+  lastActivityKind?: ActivityKind | null;
+  /** The engine of a conversation the key has running now, or null. */
+  conversationEngine?: Engine | null;
 }
+
+export type ActivityKind = "llm" | Engine;
 
 /** What issuing returns: the only answer that carries the full key, to hand to the candidate. */
 export interface IssuedKey extends InterviewKey {
@@ -170,6 +178,26 @@ export const formatUsage = (k: InterviewKey) =>
   ]
     .filter(Boolean)
     .join(" · ");
+
+const ACTIVITY_LABEL: Record<ActivityKind, string> = { llm: "LLM", ...ENGINE_LABEL };
+
+function ago(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const h = Math.floor(minutes / 60);
+  return `${h}h ${minutes % 60}m ago`;
+}
+
+/** "active 3 min ago · LLM", "in a conversation now · ElevenLabs" or "not used yet". */
+export function formatActivity(k: InterviewKey, now: number): string {
+  if (k.conversationEngine) return `in a conversation now · ${ENGINE_LABEL[k.conversationEngine]}`;
+  if (k.lastActivityAt && k.lastActivityKind) {
+    return `active ${ago(now - k.lastActivityAt)} · ${ACTIVITY_LABEL[k.lastActivityKind]}`;
+  }
+  // undefined: an older Worker, or the meter could not be read.
+  return k.lastActivityAt === null ? "not used yet" : "";
+}
 
 /** Spent enough that the next few calls may be refused: worth a glance mid-interview. */
 export const nearBudget = (spentUsd = 0, budgetUsd?: number) =>

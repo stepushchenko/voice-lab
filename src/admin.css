@@ -137,6 +137,12 @@
   white-space: nowrap;
 }
 
+.admin-activity {
+  font: 12px/1 var(--mono);
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
 .admin-spend[data-near="true"] {
   color: var(--fail);
 }

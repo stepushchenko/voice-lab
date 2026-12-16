@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AdminUnauthorized,
   createAdminClient,
+  formatActivity,
   formatRemaining,
   formatSpend,
   formatUsage,
@@ -170,5 +171,34 @@ describe("voice spending", () => {
 
   it("leaves voice out for a Worker that does not count it", () => {
     expect(formatUsage({ ...key, spentUsd: 0, budgetUsd: 5 })).toBe("LLM $0 / $5");
+  });
+});
+
+describe("last activity of a key", () => {
+  const key = { id: "k", hint: "vibe_…", label: "", engine: "elevenlabs" as const, issuedAt: 0, expiresAt: 0 };
+  const now = 1_000_000_000;
+
+  it("says how long ago the key was used, and for what", () => {
+    expect(formatActivity({ ...key, lastActivityAt: now - 3 * 60_000, lastActivityKind: "llm" }, now))
+      .toBe("active 3 min ago · LLM");
+    expect(formatActivity({ ...key, lastActivityAt: now - 95 * 60_000, lastActivityKind: "deepgram" }, now))
+      .toBe("active 1h 35m ago · Deepgram");
+    expect(formatActivity({ ...key, lastActivityAt: now - 10_000, lastActivityKind: "elevenlabs" }, now))
+      .toBe("active just now · ElevenLabs");
+  });
+
+  it("shows a conversation running now ahead of the last activity", () => {
+    expect(formatActivity({
+      ...key, lastActivityAt: now - 20_000, lastActivityKind: "llm", conversationEngine: "elevenlabs",
+    }, now)).toBe("in a conversation now · ElevenLabs");
+  });
+
+  it("says a key was never used", () => {
+    expect(formatActivity({ ...key, lastActivityAt: null, lastActivityKind: null, conversationEngine: null }, now))
+      .toBe("not used yet");
+  });
+
+  it("shows nothing for a Worker that does not report activity", () => {
+    expect(formatActivity(key, now)).toBe("");
   });
 });

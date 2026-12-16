@@ -8,6 +8,7 @@ import { clientIp, withinLimit } from "./signin.js";
 import { liveKey } from "./keys.js";
 import { meter } from "./meter.js";
 import { STALE_MS, mayStillReport, openVoiceSession, recordVoiceSession } from "./voice.js";
+import { noteActivity, recordActivity } from "./activity.js";
 
 export const LLM_PATHS = ["/llm/v1/chat/completions", "/llm/v1/models"];
 
@@ -88,8 +89,17 @@ export class LlmBudget {
     const { op, micros = 0, limitMicros = 0, expiresAt, session } = body;
     const kv = this.storage.kv;
     const spent = kv.get("spentMicros") ?? 0;
+    // Any op may carry it; the recheck of a running conversation sends it with the session.
+    if (body.activity) recordActivity(kv, body.activity);
     if (op === "read") {
-      return Response.json({ spentMicros: spent, voice: kv.get("voice") ?? [], voiceClosed: kv.get("voiceClosed") });
+      return Response.json({
+        spentMicros: spent, voice: kv.get("voice") ?? [], voiceClosed: kv.get("voiceClosed"), activity: kv.get("activity"),
+      });
+    }
+
+    if (op === "activity") {
+      if (expiresAt) await this.armAlarm(expiresAt);
+      return Response.json({ ok: true });
     }
 
     if (op === "open") {
@@ -238,6 +248,7 @@ export async function handleLlm(req, env, ctx, { path, json, refuse }) {
   const live = await liveKey(token, env);
   if (!live) return refused("llm_key_invalid", 401, "invalid interview key", "authentication_error");
   const { id: tokenHash, record } = live;
+  noteActivity(env, ctx, live, "llm");
   if (!(await withinLimit(env.LLM_LIMIT, `key:${tokenHash}`))) {
     return refused("llm_key_rate_limited", 429, "too many requests", "rate_limit_error");
   }
