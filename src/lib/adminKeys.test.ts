@@ -2,13 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AdminUnauthorized,
   createAdminClient,
-  formatActivity,
+  describeActivity,
+  elevenLabsUsd,
+  formatIssued,
   formatRemaining,
-  formatSpend,
-  formatUsage,
-  formatVoice,
-  nearAnyBudget,
-  nearBudget,
+  meter,
+  runningOut,
+  unusedEngine,
   requestCode,
   verifyCode,
 } from "./adminKeys";
@@ -110,95 +110,96 @@ describe("remaining time", () => {
   const now = 1_000_000;
 
   it("counts down in hours and minutes", () => {
-    expect(formatRemaining(now + 3 * 3600_000 + 40 * 60_000, now)).toBe("3h 40m left");
+    expect(formatRemaining(now + 3 * 3600_000 + 4 * 60_000, now)).toBe("3h 04m");
   });
 
   it("drops the hour once under one", () => {
-    expect(formatRemaining(now + 25 * 60_000, now)).toBe("25m left");
+    expect(formatRemaining(now + 25 * 60_000, now)).toBe("25m");
   });
 
   it("says expired rather than counting negative", () => {
     expect(formatRemaining(now - 60_000, now)).toBe("expired");
   });
+
+  it("marks the last half hour", () => {
+    expect([runningOut(now + 31 * 60_000, now), runningOut(now + 29 * 60_000, now)]).toEqual([false, true]);
+  });
 });
 
-describe("LLM spending", () => {
+describe("when a key was issued", () => {
+  it("shows the local time and the length of the key", () => {
+    const issuedAt = new Date(2026, 0, 5, 9, 5).getTime();
+    expect(formatIssued({
+      id: "k", hint: "", label: "", engine: "elevenlabs", issuedAt, expiresAt: issuedAt + 4 * 3600_000,
+    })).toBe("issued 09:05 · 4h");
+  });
+});
+
+describe("spending against a ceiling", () => {
   it("shows cents spent against the whole-dollar budget", () => {
-    expect(formatSpend(0.4213, 5)).toBe("LLM $0.42 / $5");
+    expect(meter(0.4213, 5)).toMatchObject({ spent: "$0.42", budget: "$5", level: "ok" });
   });
 
-  it("shows nothing for a Worker that predates budgets", () => {
-    expect(formatSpend(undefined, undefined)).toBe("");
+  it("shows nothing for a Worker that predates budgets or could not count", () => {
+    expect([meter(undefined, 5), meter(1, undefined)]).toEqual([null, null]);
   });
 
-  it("flags a key at four fifths of its budget, not before", () => {
-    expect([nearBudget(3.99, 5), nearBudget(4, 5)]).toEqual([false, true]);
+  it("warns at four fifths of the budget and alarms near the end", () => {
+    expect([meter(3.99, 5)?.level, meter(4, 5)?.level, meter(4.75, 5)?.level]).toEqual(["ok", "warn", "bad"]);
+  });
+
+  it("does not draw the bar past full", () => {
+    expect(meter(7, 5)?.share).toBe(1);
   });
 });
 
-describe("voice spending", () => {
+describe("voice spending per engine", () => {
   const key = { id: "k", hint: "vibe_…", label: "", engine: "elevenlabs" as const, issuedAt: 0, expiresAt: 0 };
 
-  it("puts voice minutes and dollars before the LLM budget", () => {
-    expect(formatUsage({ ...key, voiceMinutes: 12.4, voiceUsd: 0.9921, spentUsd: 0.42, budgetUsd: 5 }))
-      .toBe("Voice 12.4 min ≈ $0.99 · LLM $0.42 / $5");
+  it("takes ElevenLabs as the voice spend that is not Deepgram", () => {
+    expect(elevenLabsUsd({ ...key, voiceUsd: 0.9, deepgramUsd: 0.3 })).toBeCloseTo(0.6);
+    expect(elevenLabsUsd(key)).toBeUndefined();
   });
 
-  it("shows the ceiling against Deepgram alone, since ElevenLabs has none", () => {
-    expect(formatUsage({
-      ...key, voiceMinutes: 12, voiceUsd: 0.9, deepgramUsd: 0.3, voiceBudgetUsd: 5, spentUsd: 0.42, budgetUsd: 5,
-    })).toBe("Voice 12 min ≈ $0.90 · Deepgram $0.30 / $5 · LLM $0.42 / $5");
-  });
-
-  it("flags a key near its Deepgram budget even when its LLM spend is low", () => {
-    expect(nearAnyBudget({ ...key, deepgramUsd: 4, voiceBudgetUsd: 5, spentUsd: 0, budgetUsd: 5 })).toBe(true);
-    expect(nearAnyBudget({ ...key, deepgramUsd: 3.9, voiceBudgetUsd: 5, spentUsd: 0, budgetUsd: 5 })).toBe(false);
-  });
-
-  it("does not flag a key for ElevenLabs spend, which has no ceiling", () => {
-    expect(nearAnyBudget({ ...key, voiceUsd: 40, deepgramUsd: 0, voiceBudgetUsd: 5, spentUsd: 0, budgetUsd: 5 }))
-      .toBe(false);
-  });
-
-  it("says when the Worker could not read the voice meter", () => {
-    expect(formatUsage({ ...key, voiceUnavailable: true, voiceBudgetUsd: 5, spentUsd: 0, budgetUsd: 5 }))
-      .toBe("Voice usage unavailable · LLM $0 / $5");
-  });
-
-  it("shows whole minutes without a decimal", () => {
-    expect(formatVoice(3, 0.24)).toBe("Voice 3 min ≈ $0.24");
-  });
-
-  it("leaves voice out for a Worker that does not count it", () => {
-    expect(formatUsage({ ...key, spentUsd: 0, budgetUsd: 5 })).toBe("LLM $0 / $5");
+  it("puts a dash only for an engine the key is not on and never used", () => {
+    expect(unusedEngine(key, "deepgram", 0)).toBe(true);
+    expect(unusedEngine(key, "deepgram", 0.3)).toBe(false);
+    expect(unusedEngine(key, "elevenlabs", 0)).toBe(false);
   });
 });
 
 describe("last activity of a key", () => {
   const key = { id: "k", hint: "vibe_…", label: "", engine: "elevenlabs" as const, issuedAt: 0, expiresAt: 0 };
+  const never = { lastActivityAt: null, lastActivityKind: null, conversationEngine: null };
   const now = 1_000_000_000;
 
   it("says how long ago the key was used, and for what", () => {
-    expect(formatActivity({ ...key, lastActivityAt: now - 3 * 60_000, lastActivityKind: "llm" }, now))
-      .toBe("active 3 min ago · LLM");
-    expect(formatActivity({ ...key, lastActivityAt: now - 95 * 60_000, lastActivityKind: "deepgram" }, now))
-      .toBe("active 1h 35m ago · Deepgram");
-    expect(formatActivity({ ...key, lastActivityAt: now - 10_000, lastActivityKind: "elevenlabs" }, now))
-      .toBe("active just now · ElevenLabs");
+    expect(describeActivity({ ...key, lastActivityAt: now - 3 * 60_000, lastActivityKind: "llm" }, now))
+      .toEqual({ state: "recent", text: "3 min ago", detail: "LLM" });
+    expect(describeActivity({ ...key, lastActivityAt: now - 95 * 60_000, lastActivityKind: "deepgram" }, now))
+      .toEqual({ state: "recent", text: "1h 35m ago", detail: "Deepgram" });
+    expect(describeActivity({ ...key, lastActivityAt: now - 10_000, lastActivityKind: "elevenlabs" }, now))
+      .toEqual({ state: "recent", text: "just now", detail: "ElevenLabs" });
   });
 
   it("shows a conversation running now ahead of the last activity", () => {
-    expect(formatActivity({
+    expect(describeActivity({
       ...key, lastActivityAt: now - 20_000, lastActivityKind: "llm", conversationEngine: "elevenlabs",
-    }, now)).toBe("in a conversation now · ElevenLabs");
+    }, now)).toEqual({ state: "live", text: "In conversation", detail: "ElevenLabs" });
   });
 
-  it("says a key was never used", () => {
-    expect(formatActivity({ ...key, lastActivityAt: null, lastActivityKind: null, conversationEngine: null }, now))
-      .toBe("not used yet");
+  it("says a key was never used only while it has spent nothing", () => {
+    expect(describeActivity({ ...key, ...never, spentUsd: 0, voiceUsd: 0 }, now)?.text).toBe("Not used yet");
+  });
+
+  it("does not call a key unused once it has spent money", () => {
+    expect(describeActivity({ ...key, ...never, spentUsd: 2, voiceUsd: 0 }, now)?.text)
+      .toBe("No activity recorded yet");
+    expect(describeActivity({ ...key, ...never, spentUsd: 0, voiceUsd: 0.4 }, now)?.text)
+      .toBe("No activity recorded yet");
   });
 
   it("shows nothing for a Worker that does not report activity", () => {
-    expect(formatActivity(key, now)).toBe("");
+    expect(describeActivity(key, now)).toBeNull();
   });
 });

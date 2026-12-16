@@ -140,44 +140,62 @@ export function createAdminClient(
   };
 }
 
-/** "in 3h 40m" — an expiry timestamp is not something to read off a clock mid-interview. */
+/** "3h 04m": an expiry timestamp is not something to read off a clock mid-interview. */
 export function formatRemaining(expiresAt: number, now: number): string {
   const ms = expiresAt - now;
   if (ms <= 0) return "expired";
   const minutes = Math.round(ms / 60_000);
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
-  return h > 0 ? `${h}h ${m}m left` : `${m}m left`;
+  return h > 0 ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m`;
 }
 
-const dollars = (usd: number) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+/** Under half an hour: the interview may end before the candidate does. */
+export const runningOut = (expiresAt: number, now: number) => expiresAt - now < 30 * 60_000;
 
-/** "LLM $0.42 / $5": an older Worker sends no budget, and then there is nothing to show. */
-export function formatSpend(spentUsd: number | undefined, budgetUsd: number | undefined): string {
-  if (budgetUsd === undefined) return "";
-  return `LLM ${dollars(spentUsd ?? 0)} / ${dollars(budgetUsd)}`;
+/** "issued 14:02 · 4h", in the admin's own time. */
+export function formatIssued(k: InterviewKey): string {
+  const at = new Date(k.issuedAt);
+  const clock = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+  return `issued ${clock} · ${Math.round((k.expiresAt - k.issuedAt) / 3600_000)}h`;
 }
 
-/** "Voice 12 min ≈ $0.90": approximate, since a call still going is priced at list rate. */
-export function formatVoice(minutes: number | undefined, usd: number | undefined): string {
-  if (minutes === undefined || usd === undefined) return "";
-  return `Voice ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} min ≈ $${usd.toFixed(2)}`;
+export const formatUsd = (usd: number) => `$${usd.toFixed(2)}`;
+const wholeOrCents = (usd: number) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+
+export type MeterLevel = "ok" | "warn" | "bad";
+
+export interface Meter {
+  spent: string;
+  budget: string;
+  /** 0..1, for the bar. */
+  share: number;
+  level: MeterLevel;
 }
 
-export function formatDeepgramCap(usd: number | undefined, budgetUsd: number | undefined): string {
-  if (usd === undefined || budgetUsd === undefined) return "";
-  return `Deepgram $${usd.toFixed(2)} / ${dollars(budgetUsd)}`;
+/** Spent enough that the next few calls may be refused: worth a glance mid-interview. */
+export const nearBudget = (spentUsd = 0, budgetUsd?: number) =>
+  budgetUsd !== undefined && spentUsd >= budgetUsd * 0.8;
+
+/** Spent against a ceiling; null when the Worker sends no ceiling or could not count. */
+export function meter(spentUsd: number | undefined, budgetUsd: number | undefined): Meter | null {
+  if (spentUsd === undefined || budgetUsd === undefined || budgetUsd <= 0) return null;
+  const share = Math.min(1, spentUsd / budgetUsd);
+  return {
+    spent: formatUsd(spentUsd),
+    budget: wholeOrCents(budgetUsd),
+    share,
+    level: share >= 0.95 ? "bad" : nearBudget(spentUsd, budgetUsd) ? "warn" : "ok",
+  };
 }
 
-/** Everything the key has spent, on one line. */
-export const formatUsage = (k: InterviewKey) =>
-  [
-    k.voiceUnavailable ? "Voice usage unavailable" : formatVoice(k.voiceMinutes, k.voiceUsd),
-    formatDeepgramCap(k.deepgramUsd, k.voiceBudgetUsd),
-    formatSpend(k.spentUsd, k.budgetUsd),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+/** ElevenLabs dollars: the part of the voice spend that is not Deepgram. It has no ceiling. */
+export const elevenLabsUsd = (k: InterviewKey) =>
+  k.voiceUsd === undefined ? undefined : Math.max(0, k.voiceUsd - (k.deepgramUsd ?? 0));
+
+/** A dash rather than $0.00 for an engine the key is not on and never used. */
+export const unusedEngine = (k: InterviewKey, engine: Engine, usd: number | undefined) =>
+  k.engine !== engine && !usd;
 
 const ACTIVITY_LABEL: Record<ActivityKind, string> = { llm: "LLM", ...ENGINE_LABEL };
 
@@ -189,20 +207,25 @@ function ago(ms: number): string {
   return `${h}h ${minutes % 60}m ago`;
 }
 
-/** "active 3 min ago · LLM", "in a conversation now · ElevenLabs" or "not used yet". */
-export function formatActivity(k: InterviewKey, now: number): string {
-  if (k.conversationEngine) return `in a conversation now · ${ENGINE_LABEL[k.conversationEngine]}`;
-  if (k.lastActivityAt && k.lastActivityKind) {
-    return `active ${ago(now - k.lastActivityAt)} · ${ACTIVITY_LABEL[k.lastActivityKind]}`;
-  }
-  // undefined: an older Worker, or the meter could not be read.
-  return k.lastActivityAt === null ? "not used yet" : "";
+export interface Activity {
+  state: "live" | "recent" | "none";
+  text: string;
+  /** What the key was used for. */
+  detail?: string;
 }
 
-/** Spent enough that the next few calls may be refused: worth a glance mid-interview. */
-export const nearBudget = (spentUsd = 0, budgetUsd?: number) =>
-  budgetUsd !== undefined && spentUsd >= budgetUsd * 0.8;
-
-/** Near either limit, LLM or Deepgram. */
-export const nearAnyBudget = (k: InterviewKey) =>
-  nearBudget(k.spentUsd, k.budgetUsd) || nearBudget(k.deepgramUsd, k.voiceBudgetUsd);
+/**
+ * The last-activity cell, or null for a Worker that does not report activity. A key that has
+ * spent money but has no activity on record is not called unused: the record is what is missing.
+ */
+export function describeActivity(k: InterviewKey, now: number): Activity | null {
+  if (k.conversationEngine) {
+    return { state: "live", text: "In conversation", detail: ENGINE_LABEL[k.conversationEngine] };
+  }
+  if (k.lastActivityAt && k.lastActivityKind) {
+    return { state: "recent", text: ago(now - k.lastActivityAt), detail: ACTIVITY_LABEL[k.lastActivityKind] };
+  }
+  if (k.lastActivityAt !== null) return null;
+  const spent = (k.spentUsd ?? 0) > 0 || (k.voiceUsd ?? 0) > 0;
+  return { state: "none", text: spent ? "No activity recorded yet" : "Not used yet" };
+}
