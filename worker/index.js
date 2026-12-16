@@ -9,7 +9,10 @@ import {
   handleAgentSocket, handleDeepgramSocket, issueTicket, socketUrl,
 } from "./agent.js";
 import { keyHint, keyName, keyNameById, liveKey, storedKeys } from "./keys.js";
-import { VOICE_BUDGET_REASON, VOICE_BUDGET_USD, voiceLeftUsd, voiceUsage } from "./voice.js";
+import {
+  CAPPED_ENGINE, VOICE_BUDGET_REASON, VOICE_BUDGET_USD, VOICE_METER_UNAVAILABLE, meterError,
+  voiceLeftForNewConversation, voiceUsage,
+} from "./voice.js";
 
 export { AddressGuard } from "./guard.js";
 export { LlmBudget } from "./llm.js";
@@ -210,7 +213,10 @@ async function listInterviewKeys(env, json) {
         budgetUsd: budgetUsdOf(stored),
         // One meter failing must not take the whole list down with it.
         spentUsd: await spentUsd(env, id).catch(() => undefined),
-        ...(await voiceUsage(env, id).catch(() => ({}))),
+        ...(await voiceUsage(env, id).catch((error) => {
+          meterError("voice_meter_unreadable", { keyId: id, detail: String(error?.message ?? error) });
+          return { voiceUnavailable: true };
+        })),
         voiceBudgetUsd: VOICE_BUDGET_USD,
       };
     }),
@@ -329,8 +335,10 @@ export default {
     // Asked before every conversation, so a switch in the admin page applies to the next one.
     if (path === "/engine") return json({ engine: who.engine });
 
-    if ((await voiceLeftUsd(env, who.id)) <= 0) {
-      return refuse("voice_budget_exhausted", 402, VOICE_BUDGET_REASON);
+    if (who.engine === CAPPED_ENGINE) {
+      const leftUsd = await voiceLeftForNewConversation(env, who.id, who.engine);
+      if (leftUsd === undefined) return refuse("voice_meter_unavailable", 503, VOICE_METER_UNAVAILABLE);
+      if (leftUsd <= 0) return refuse("voice_budget_exhausted", 402, VOICE_BUDGET_REASON);
     }
 
     // The agent id never reaches the page, and the agent only answers the Origin the Worker sets.

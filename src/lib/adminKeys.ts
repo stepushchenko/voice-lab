@@ -24,8 +24,11 @@ export interface InterviewKey {
   /** Conversations through the Worker's voice relays: minutes, and dollars as billed or estimated. */
   voiceMinutes?: number;
   voiceUsd?: number;
-  /** Where the Worker ends the key's conversations. */
+  /** The Deepgram part of voiceUsd, and where the Worker ends Deepgram conversations; ElevenLabs has no ceiling. */
+  deepgramUsd?: number;
   voiceBudgetUsd?: number;
+  /** The Worker could not read the key's voice meter. */
+  voiceUnavailable?: boolean;
 }
 
 /** What issuing returns: the only answer that carries the full key, to hand to the candidate. */
@@ -147,16 +150,24 @@ export function formatSpend(spentUsd: number | undefined, budgetUsd: number | un
   return `LLM ${dollars(spentUsd ?? 0)} / ${dollars(budgetUsd)}`;
 }
 
-/** "Voice 12 min ≈ $0.90 / $15": approximate, since a call still going is priced at list rate. */
-export function formatVoice(minutes: number | undefined, usd: number | undefined, budgetUsd?: number): string {
+/** "Voice 12 min ≈ $0.90": approximate, since a call still going is priced at list rate. */
+export function formatVoice(minutes: number | undefined, usd: number | undefined): string {
   if (minutes === undefined || usd === undefined) return "";
-  const limit = budgetUsd === undefined ? "" : ` / ${dollars(budgetUsd)}`;
-  return `Voice ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} min ≈ $${usd.toFixed(2)}${limit}`;
+  return `Voice ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} min ≈ $${usd.toFixed(2)}`;
+}
+
+export function formatDeepgramCap(usd: number | undefined, budgetUsd: number | undefined): string {
+  if (usd === undefined || budgetUsd === undefined) return "";
+  return `Deepgram $${usd.toFixed(2)} / ${dollars(budgetUsd)}`;
 }
 
 /** Everything the key has spent, on one line. */
 export const formatUsage = (k: InterviewKey) =>
-  [formatVoice(k.voiceMinutes, k.voiceUsd, k.voiceBudgetUsd), formatSpend(k.spentUsd, k.budgetUsd)]
+  [
+    k.voiceUnavailable ? "Voice usage unavailable" : formatVoice(k.voiceMinutes, k.voiceUsd),
+    formatDeepgramCap(k.deepgramUsd, k.voiceBudgetUsd),
+    formatSpend(k.spentUsd, k.budgetUsd),
+  ]
     .filter(Boolean)
     .join(" · ");
 
@@ -164,6 +175,6 @@ export const formatUsage = (k: InterviewKey) =>
 export const nearBudget = (spentUsd = 0, budgetUsd?: number) =>
   budgetUsd !== undefined && spentUsd >= budgetUsd * 0.8;
 
-/** Near either limit, LLM or voice. */
+/** Near either limit, LLM or Deepgram. */
 export const nearAnyBudget = (k: InterviewKey) =>
-  nearBudget(k.spentUsd, k.budgetUsd) || nearBudget(k.voiceUsd, k.voiceBudgetUsd);
+  nearBudget(k.spentUsd, k.budgetUsd) || nearBudget(k.deepgramUsd, k.voiceBudgetUsd);

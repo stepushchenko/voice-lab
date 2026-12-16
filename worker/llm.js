@@ -6,6 +6,8 @@
 
 import { clientIp, withinLimit } from "./signin.js";
 import { liveKey } from "./keys.js";
+import { meter } from "./meter.js";
+import { openVoiceSession } from "./voice.js";
 
 export const LLM_PATHS = ["/llm/v1/chat/completions", "/llm/v1/models"];
 
@@ -72,8 +74,8 @@ export function parseBudget(value) {
  * One Durable Object per key, named by the key's hash. KV cannot count — parallel
  * read-modify-writes lose updates, and it allows one write per second per key — while a
  * candidate's server easily fires several calls at once. Storage reads and writes here are
- * synchronous, so check-and-reserve is atomic. It also keeps the key's voice sessions
- * (voice.js). The alarm drops both when the key expires.
+ * synchronous, so check-and-reserve is atomic. It also keeps the key's voice sessions and
+ * spent socket tickets (voice.js). The alarm drops all of it when the key expires.
  */
 export class LlmBudget {
   constructor(state) {
@@ -81,10 +83,17 @@ export class LlmBudget {
   }
 
   async fetch(req) {
-    const { op, micros = 0, limitMicros = 0, expiresAt, session } = await req.json();
+    const body = await req.json();
+    const { op, micros = 0, limitMicros = 0, expiresAt, session } = body;
     const kv = this.storage.kv;
     const spent = kv.get("spentMicros") ?? 0;
     if (op === "read") return Response.json({ spentMicros: spent, voice: kv.get("voice") ?? [] });
+
+    if (op === "open") {
+      const opened = openVoiceSession(kv, body);
+      if (expiresAt) await this.storage.setAlarm(expiresAt);
+      return Response.json(opened);
+    }
 
     // Voice sessions, see voice.js. A partial record merges into the one with the same id,
     // so a session's end may land before its start without losing either.
@@ -120,15 +129,6 @@ export class LlmBudget {
   async alarm() {
     await this.storage.deleteAll();
   }
-}
-
-export async function meter(env, tokenHash, op, args = {}) {
-  const stub = env.LLM_BUDGET.get(env.LLM_BUDGET.idFromName(tokenHash));
-  const r = await stub.fetch("https://budget/", {
-    method: "POST",
-    body: JSON.stringify({ op, ...args }),
-  });
-  return r.json();
 }
 
 /** What the key has spent so far, in dollars; 0 where no meter is bound. */

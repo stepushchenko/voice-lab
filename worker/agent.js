@@ -7,7 +7,10 @@
  */
 
 import { liveKeyById } from "./keys.js";
-import { VOICE_BUDGET_REASON, voiceLeftUsd, voiceSession, watchVoiceBudget } from "./voice.js";
+import {
+  CAPPED_ENGINE, VOICE_BUDGET_REASON, VOICE_BUSY_REASON, VOICE_METER_UNAVAILABLE, VOICE_METER_WRITE_REASON,
+  voiceLeftForNewConversation, voiceSession, watchVoiceBudget,
+} from "./voice.js";
 
 export const AGENT_SOCKET_PATH = "/agent/ws";
 export const DEEPGRAM_SOCKET_PATH = "/deepgram/ws";
@@ -68,7 +71,7 @@ export async function issueTicket(secret, keyId, path, now = Date.now()) {
   return `${payload}.${base64url(signature)}`;
 }
 
-/** { verdict: "ok", keyId }, or the verdict why it is refused: missing, invalid, expired. */
+/** { verdict: "ok", keyId, nonce, expires }, or the verdict why it is refused: missing, invalid, expired. */
 export async function checkTicket(ticket, secret, path, now = Date.now()) {
   if (!ticket) return { verdict: "missing" };
   const parts = ticket.split(".");
@@ -85,7 +88,7 @@ export async function checkTicket(ticket, secret, path, now = Date.now()) {
     "HMAC", await hmacKey(secret), signatureBytes, enc.encode(`${path} ${expires}.${nonce}.${keyId}`),
   );
   if (!valid) return { verdict: "invalid" };
-  return Number(expires) > now ? { verdict: "ok", keyId } : { verdict: "expired" };
+  return Number(expires) > now ? { verdict: "ok", keyId, nonce, expires: Number(expires) } : { verdict: "expired" };
 }
 
 /** Where the page opens its socket: this Worker, on whatever host the request reached. */
@@ -158,20 +161,47 @@ async function relay(req, env, ctx, { json, refuse, log }, spec) {
   if (missing) return refuse(`${spec.label}_not_configured`, 503, `${spec.label} proxy not configured: ${missing} is not set`);
 
   const query = new URL(req.url).searchParams;
-  const { verdict, keyId } = await checkTicket(query.get("ticket"), env.AGENT_TICKET_SECRET, spec.path);
-  if (verdict !== "ok") return refuse(`ticket_${verdict}`, 401, `ticket ${verdict}`);
+  const ticket = await checkTicket(query.get("ticket"), env.AGENT_TICKET_SECRET, spec.path);
+  if (ticket.verdict !== "ok") return refuse(`ticket_${ticket.verdict}`, 401, `ticket ${ticket.verdict}`);
+  const { keyId } = ticket;
   // Revoking a key also stops a ticket issued to it a few seconds earlier.
   const key = await liveKeyById(keyId, env);
   if (!key) return refuse("key_invalid", 401, "key is no longer valid");
 
-  // A ticket lives a minute, so the budget is checked again here, not only when it is issued.
-  const leftUsd = await voiceLeftUsd(env, keyId);
-  if (leftUsd <= 0) {
-    log("voice_budget_exhausted");
+  /** The page shows a close reason; a refused handshake would reach it as a bare 1006. */
+  const closedAtOnce = (code, reason) => {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
-    closeWith(server, 1008, VOICE_BUDGET_REASON);
+    closeWith(server, code, reason);
     return upgradeResponse(client, req, spec.subprotocol);
+  };
+
+  // A ticket lives a minute, so the budget is checked again here, not only when it is issued.
+  if (spec.engine === CAPPED_ENGINE) {
+    const leftUsd = await voiceLeftForNewConversation(env, keyId, spec.engine);
+    if (leftUsd === undefined) return refuse("voice_meter_unavailable", 503, VOICE_METER_UNAVAILABLE);
+    if (leftUsd <= 0) {
+      log("voice_budget_exhausted");
+      return closedAtOnce(1008, VOICE_BUDGET_REASON);
+    }
+  }
+
+  // On the meter before the provider is called, or a socket could talk unmetered.
+  const usage = voiceSession(env, ctx, key, spec.engine);
+  let opened;
+  try {
+    opened = await usage.open(ticket);
+  } catch {
+    return closedAtOnce(1011, VOICE_METER_WRITE_REASON);
+  }
+  if (opened.refused === "ticket_used") return refuse("ticket_used", 401, "ticket used");
+  if (opened.refused === "budget") {
+    log("voice_budget_exhausted");
+    return closedAtOnce(1008, VOICE_BUDGET_REASON);
+  }
+  if (opened.refused === "busy") {
+    log("voice_sessions_busy");
+    return closedAtOnce(1008, VOICE_BUSY_REASON);
   }
 
   let upstream = null;
@@ -183,28 +213,24 @@ async function relay(req, env, ctx, { json, refuse, log }, spec) {
   } catch {
     failure = `${spec.engine} unreachable`;
   }
+  if (!upstream) {
+    usage.end();
+    log("upstream_failed", { detail: failure });
+    return closedAtOnce(1011, failure);
+  }
 
   const [client, server] = Object.values(new WebSocketPair());
   server.accept();
-  if (!upstream) {
-    log("upstream_failed", { detail: failure });
-    // The page shows a close reason; a failed handshake would reach it as a bare 1006.
-    closeWith(server, 1011, failure);
-    return upgradeResponse(client, req, spec.subprotocol);
-  }
-
   upstream.accept();
-  const usage = voiceSession(env, ctx, key, spec.engine);
-  spec.opened?.(usage);
   const hangUp = (reason) => {
     unwatch();
     usage.end();
     closeWith(server, 1008, reason);
     closeWith(upstream, 1000, "");
   };
-  const unwatch = watchVoiceBudget(env, keyId, spec.engine, leftUsd, () => {
-    log("voice_budget_exhausted");
-    hangUp(VOICE_BUDGET_REASON);
+  const unwatch = watchVoiceBudget(env, key, spec.engine, usage, opened.leftUsd, (logReason, closeReason) => {
+    log(logReason);
+    hangUp(closeReason);
   });
   for (const socket of [server, upstream]) {
     for (const type of ["close", "error"]) {
@@ -224,7 +250,6 @@ async function relay(req, env, ctx, { json, refuse, log }, spec) {
   return upgradeResponse(client, req, spec.subprotocol);
 }
 
-/** ElevenLabs names the conversation in its first message; the bill is fetched by that id. */
 function conversationIdOf(data) {
   if (typeof data !== "string" || !data.includes("conversation_initiation_metadata")) return null;
   try {
@@ -256,7 +281,7 @@ export function handleAgentSocket(req, env, ctx, tools) {
     },
     fromUpstream(data, usage) {
       // Audio frames are JSON too, and large: stop looking once the id is known.
-      if (!usage.started) usage.start(conversationIdOf(data));
+      if (!usage.named) usage.name(conversationIdOf(data));
       return data;
     },
   });
@@ -280,6 +305,20 @@ export function pinModels(settings) {
   };
 }
 
+const WHITESPACE = [0x20, 0x09, 0x0a, 0x0d];
+
+/** Audio is binary and messages are text; a message sent as binary would skip the checks on text. */
+function carriesJson(data) {
+  const bytes = new Uint8Array(data);
+  if (bytes.find((b) => !WHITESPACE.includes(b)) !== 0x7b) return false;
+  try {
+    JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Deepgram's Voice Agent, with the API key on our side of the socket and the models pinned. */
 export function handleDeepgramSocket(req, env, ctx, tools) {
   return relay(req, env, ctx, tools, {
@@ -289,10 +328,8 @@ export function handleDeepgramSocket(req, env, ctx, tools) {
     missing: deepgramConfigMissing,
     headers: { authorization: `Token ${env.DEEPGRAM_API_KEY}` },
     target: () => DEEPGRAM_UPSTREAM,
-    // Deepgram bills socket time, so the clock starts with the socket.
-    opened: (usage) => usage.start(crypto.randomUUID()),
     fromPage(data, hangUp) {
-      if (typeof data !== "string") return data;
+      if (typeof data !== "string") return carriesJson(data) ? null : data;
       let message;
       try {
         message = JSON.parse(data);

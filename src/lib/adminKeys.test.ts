@@ -143,14 +143,25 @@ describe("voice spending", () => {
       .toBe("Voice 12.4 min ≈ $0.99 · LLM $0.42 / $5");
   });
 
-  it("shows voice against its budget when the Worker sends one", () => {
-    expect(formatUsage({ ...key, voiceMinutes: 12, voiceUsd: 0.9, voiceBudgetUsd: 15, spentUsd: 0.42, budgetUsd: 5 }))
-      .toBe("Voice 12 min ≈ $0.90 / $15 · LLM $0.42 / $5");
+  it("shows the ceiling against Deepgram alone, since ElevenLabs has none", () => {
+    expect(formatUsage({
+      ...key, voiceMinutes: 12, voiceUsd: 0.9, deepgramUsd: 0.3, voiceBudgetUsd: 15, spentUsd: 0.42, budgetUsd: 5,
+    })).toBe("Voice 12 min ≈ $0.90 · Deepgram $0.30 / $15 · LLM $0.42 / $5");
   });
 
-  it("flags a key near its voice budget even when its LLM spend is low", () => {
-    expect(nearAnyBudget({ ...key, voiceUsd: 12, voiceBudgetUsd: 15, spentUsd: 0, budgetUsd: 5 })).toBe(true);
-    expect(nearAnyBudget({ ...key, voiceUsd: 11.9, voiceBudgetUsd: 15, spentUsd: 0, budgetUsd: 5 })).toBe(false);
+  it("flags a key near its Deepgram budget even when its LLM spend is low", () => {
+    expect(nearAnyBudget({ ...key, deepgramUsd: 12, voiceBudgetUsd: 15, spentUsd: 0, budgetUsd: 5 })).toBe(true);
+    expect(nearAnyBudget({ ...key, deepgramUsd: 11.9, voiceBudgetUsd: 15, spentUsd: 0, budgetUsd: 5 })).toBe(false);
+  });
+
+  it("does not flag a key for ElevenLabs spend, which has no ceiling", () => {
+    expect(nearAnyBudget({ ...key, voiceUsd: 40, deepgramUsd: 0, voiceBudgetUsd: 15, spentUsd: 0, budgetUsd: 5 }))
+      .toBe(false);
+  });
+
+  it("says when the Worker could not read the voice meter", () => {
+    expect(formatUsage({ ...key, voiceUnavailable: true, voiceBudgetUsd: 15, spentUsd: 0, budgetUsd: 5 }))
+      .toBe("Voice usage unavailable · LLM $0 / $5");
   });
 
   it("shows whole minutes without a decimal", () => {

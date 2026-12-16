@@ -66,6 +66,24 @@ function fakeGuards() {
   };
 }
 
+/** LlmBudget namespace double, one real object per key id. */
+function fakeBudgets() {
+  const objects = new Map();
+  return {
+    idFromName: (name) => name,
+    get: (name) => {
+      if (!objects.has(name)) {
+        const data = new Map();
+        objects.set(name, new LlmBudget({
+          storage: { kv: { get: (k) => data.get(k), put: (k, v) => void data.set(k, v) }, setAlarm: async () => {} },
+        }));
+      }
+      const object = objects.get(name);
+      return { fetch: (url, init) => object.fetch(new Request(url, init)) };
+    },
+  };
+}
+
 /** Rate limiter double: allows `limit` calls per key, records every key it was asked about. */
 function fakeLimiter(limit) {
   const counts = new Map();
@@ -87,6 +105,7 @@ function env(over = {}) {
     ADMIN_TOKEN: "admin-secret",
     KEYS: fakeKv(LIVE_KEYS),
     GUARD: fakeGuards(),
+    LLM_BUDGET: fakeBudgets(),
     ...over,
   };
 }
@@ -643,24 +662,6 @@ describe("listing and revoking", () => {
 });
 
 describe("voice spending in the admin list", () => {
-  /** LlmBudget namespace double, one real object per key id. */
-  function fakeBudgets() {
-    const objects = new Map();
-    return {
-      idFromName: (name) => name,
-      get: (name) => {
-        if (!objects.has(name)) {
-          const data = new Map();
-          objects.set(name, new LlmBudget({
-            storage: { kv: { get: (k) => data.get(k), put: (k, v) => void data.set(k, v) }, setAlarm: async () => {} },
-          }));
-        }
-        const object = objects.get(name);
-        return { fetch: (url, init) => object.fetch(new Request(url, init)) };
-      },
-    };
-  }
-
   /** What the relays would have written for this key. */
   async function recorded(e, token, ...sessions) {
     const meter = e.LLM_BUDGET.get(await sha256(token));
@@ -688,28 +689,28 @@ describe("voice spending in the admin list", () => {
 
   it("takes ElevenLabs' dollar cost and length once the conversation is over", async () => {
     const e = keyEnv();
-    await recorded(e, "vibe_voice", { id: "conv_a", engine: "elevenlabs", startedAt: 1, ms: 50_000 });
+    await recorded(e, "vibe_voice", { id: "conv_a", conversationId: "conv_a", engine: "elevenlabs", startedAt: 1, ms: 50_000 });
     stubConversations({ conv_a: { status: "done", metadata: { cost: 900, cost_fiat: 0.0912, call_duration_secs: 60 } } });
     expect(await listed(e)).toMatchObject({ voiceMinutes: 1, voiceUsd: 0.0912 });
   });
 
   it("turns credits into dollars at the list price when there is no dollar cost", async () => {
     const e = keyEnv();
-    await recorded(e, "vibe_voice", { id: "conv_b", engine: "elevenlabs", startedAt: 1, ms: 120_000 });
+    await recorded(e, "vibe_voice", { id: "conv_b", conversationId: "conv_b", engine: "elevenlabs", startedAt: 1, ms: 120_000 });
     stubConversations({ conv_b: { status: "done", metadata: { cost: 2000, call_duration_secs: 120 } } });
     expect((await listed(e)).voiceUsd).toBeCloseTo(2000 * ELEVENLABS_USD_PER_CREDIT, 6);
   });
 
   it("estimates a conversation ElevenLabs has not billed yet at the list price per minute", async () => {
     const e = keyEnv();
-    await recorded(e, "vibe_voice", { id: "conv_c", engine: "elevenlabs", startedAt: 1, ms: 180_000 });
+    await recorded(e, "vibe_voice", { id: "conv_c", conversationId: "conv_c", engine: "elevenlabs", startedAt: 1, ms: 180_000 });
     stubConversations({ conv_c: { status: "processing", metadata: {} } });
     expect(await listed(e)).toMatchObject({ voiceMinutes: 3, voiceUsd: 3 * ELEVENLABS_USD_PER_MINUTE });
   });
 
   it("asks ElevenLabs for a bill only once", async () => {
     const e = keyEnv();
-    await recorded(e, "vibe_voice", { id: "conv_d", engine: "elevenlabs", startedAt: 1, ms: 60_000 });
+    await recorded(e, "vibe_voice", { id: "conv_d", conversationId: "conv_d", engine: "elevenlabs", startedAt: 1, ms: 60_000 });
     const fetchSpy = stubConversations({ conv_d: { status: "done", metadata: { cost_fiat: 0.1 } } });
     await listed(e);
     await listed(e);
@@ -720,19 +721,39 @@ describe("voice spending in the admin list", () => {
     const e = keyEnv();
     await recorded(e, "vibe_voice",
       { id: "dg-1", engine: "deepgram", startedAt: 1, ms: 240_000 },
-      { id: "conv_e", engine: "elevenlabs", startedAt: 1, ms: 60_000 });
+      { id: "conv_e", conversationId: "conv_e", engine: "elevenlabs", startedAt: 1, ms: 60_000 });
     stubConversations({ conv_e: { status: "done", metadata: { cost_fiat: 0.1, call_duration_secs: 60 } } });
     const key = await listed(e);
     expect(key.voiceMinutes).toBe(5);
     expect(key.voiceUsd).toBeCloseTo(4 * DEEPGRAM_USD_PER_MINUTE + 0.1, 6);
+    expect(key.deepgramUsd, "the ceiling counts Deepgram alone").toBeCloseTo(4 * DEEPGRAM_USD_PER_MINUTE, 6);
   });
 
-  it("counts a conversation still going up to now", async () => {
+  it("counts a conversation without an end up to the last time its relay saw it", async () => {
+    const e = keyEnv();
+    const startedAt = Date.now() - 10 * 3600_000;
+    await recorded(e, "vibe_voice", { id: "dg-lost", engine: "deepgram", startedAt, lastSeenAt: startedAt + 60_000 });
+    expect((await listed(e)).voiceMinutes).toBe(1);
+  });
+
+  it("does not ask ElevenLabs for the bill of a conversation still running", async () => {
     const e = keyEnv();
     const now = Date.now();
-    await recorded(e, "vibe_voice", { id: "dg-live", engine: "deepgram", startedAt: now - 60_000 });
-    vi.spyOn(Date, "now").mockReturnValue(now);
+    await recorded(e, "vibe_voice",
+      { id: "el-live", conversationId: "conv_live", engine: "elevenlabs", startedAt: now - 60_000, lastSeenAt: now });
+    const fetchSpy = stubConversations({});
     expect((await listed(e)).voiceMinutes).toBe(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("says the voice usage is unavailable instead of leaving it blank", async () => {
+    const e = env({
+      KEYS: fakeKv({ "key:vibe_voice": live({ engine: "elevenlabs" }) }),
+      LLM_BUDGET: { idFromName: (n) => n, get: () => ({ fetch: async () => { throw new Error("down"); } }) },
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await listed(e)).toMatchObject({ voiceUnavailable: true });
+    expect(error.mock.calls.map(([l]) => l).join("\n")).toContain('[voice-meter] {"reason":"voice_meter_unreadable"');
   });
 
   it("reports zero for a key that has not talked", async () => {
