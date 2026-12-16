@@ -193,7 +193,7 @@ export async function voiceLeftForNewConversation(env, keyId, engine) {
 
 /**
  * Re-reads the meter while a conversation runs: marks the session seen, ends it when the key is
- * gone, and for Deepgram when the budget is spent. A failed Deepgram read does not cut the
+ * revoked, and for Deepgram when the budget is spent. A failed Deepgram read does not cut the
  * interview: what is left is estimated from the last good read at Deepgram's price. Calls
  * `onEnd(logReason, closeReason)` at most once; returns the function that stops watching.
  */
@@ -221,7 +221,10 @@ export function watchVoiceBudget(env, key, engine, usage, leftUsd, onEnd) {
   const recheck = async () => {
     try {
       await usage.seen();
-      if (!(await liveKeyById(key.id, env))) return finish("key_invalid", KEY_GONE_REASON);
+      // KV drops an expired key on its own, so a key gone before its expiry is a revoked one;
+      // expiry mid-interview must not cut the conversation.
+      const revoked = !(await liveKeyById(key.id, env)) && Date.now() < key.record.expiresAt;
+      if (revoked) return finish("key_invalid", KEY_GONE_REASON);
       if (capped) known = { leftUsd: await voiceLeftUsd(env, key.id), at: Date.now() };
       failures = 0;
     } catch (error) {

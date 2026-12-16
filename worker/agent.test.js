@@ -866,6 +866,40 @@ describe("a running conversation, rechecked", () => {
     expect(log.mock.calls.map(([l]) => JSON.parse(l).reason)).toContain("key_invalid");
   });
 
+  it.each([
+    ["ElevenLabs", "/agent/token", "vibe_el", upgrade, "elevenlabs"],
+    ["Deepgram", "/deepgram-token", "vibe_dg", dgUpgrade, "deepgram"],
+  ])("the key expiring does not end a running %s conversation", async (_, path, token, toRequest, engine) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const e = env();
+    e.KEYS.store.set(keyName(token), JSON.stringify({ engine, expiresAt: Date.now() + 2 * 60_000 }));
+    const url = await socketUrl(e, { path, token });
+    const { server } = stubSockets();
+    await worker.fetch(toRequest(url), e);
+
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(server.closed, "past the expiry, still in KV").toBeNull();
+    // KV drops the key by its TTL a little later.
+    e.KEYS.store.delete(keyName(token));
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(server.closed, "gone from KV after its expiry").toBeNull();
+  });
+
+  it("a key past its expiry opens no new conversation", async () => {
+    const e = env();
+    const url = await socketUrl(e);
+    e.KEYS.store.set(keyName("vibe_el"), JSON.stringify({ engine: "elevenlabs", expiresAt: Date.now() - 1 }));
+    const { fetchSpy } = stubSockets();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    expect((await worker.fetch(upgrade(url), e)).status).toBe(401);
+    const r = await worker.fetch(new Request("https://worker.test/agent/token", {
+      method: "POST",
+      headers: { origin: ORIGIN, "x-vibe-token": "vibe_el" },
+    }), e);
+    expect(r.status).toBe(401);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it("does not let a Deepgram message through as a binary frame", async () => {
     const e = env();
     const url = await socketUrl(e, { path: "/deepgram-token", token: "vibe_dg" });
