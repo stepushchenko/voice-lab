@@ -59,8 +59,8 @@ page: [docs/deploy.md](docs/deploy.md#where-previews-live).
 - `src/lib/` — transport, config, token storage, the mouth's signal path
 - `src/lib/persona.ts` — the agent's role, sent as an override when the session opens
 - `src/scene/` — the scene; reads the event stream only and knows nothing about the pipeline
-- `worker/` — Cloudflare Worker: interview keys, short-lived grants, and the relay for the
-  ElevenLabs conversation socket
+- `worker/` — Cloudflare Worker: interview keys and the relays for both voice engines'
+  sockets, ElevenLabs and Deepgram
 - `tools/` — sprite builder for the character
 
 More detail, by area: [docs/](docs/). Working on the code: [CLAUDE.md](./CLAUDE.md).

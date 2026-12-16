@@ -89,7 +89,9 @@ What differs, and why the page says so:
   `SettingsApplied`, agent PCM back. There is no SDK; capture and playback are ours
   ([`deepgramAudio.ts`](../src/lib/pipeline/deepgramAudio.ts)), on one `AudioContext` for
   the echo reason above.
-- The role, the models and the functions go in `Settings`. Functions run in the page:
+- The socket is the Worker's (`/deepgram/ws?ticket=…`), which holds the API key and relays to
+  Deepgram. The role and the functions go in `Settings`; the models the page names there are
+  replaced by the Worker's, and `UpdateSpeak`/`UpdateThink` end the call. Functions run in the page:
   `FunctionCallRequest` → `FunctionCallResponse` with the same `id`, and nothing for a
   call named in `FunctionCallCancelled`.
 - `sendText` and `injectAgentMessage` map to `InjectUserMessage` and `InjectAgentMessage`.

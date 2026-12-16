@@ -4,6 +4,8 @@ import {
   createAdminClient,
   formatRemaining,
   formatSpend,
+  formatUsage,
+  formatVoice,
   nearBudget,
   requestCode,
   verifyCode,
@@ -129,5 +131,22 @@ describe("LLM spending", () => {
 
   it("flags a key at four fifths of its budget, not before", () => {
     expect([nearBudget(3.99, 5), nearBudget(4, 5)]).toEqual([false, true]);
+  });
+});
+
+describe("voice spending", () => {
+  const key = { id: "k", hint: "vibe_…", label: "", engine: "elevenlabs" as const, issuedAt: 0, expiresAt: 0 };
+
+  it("puts voice minutes and dollars before the LLM budget", () => {
+    expect(formatUsage({ ...key, voiceMinutes: 12.4, voiceUsd: 0.9921, spentUsd: 0.42, budgetUsd: 5 }))
+      .toBe("Voice 12.4 min ≈ $0.99 · LLM $0.42 / $5");
+  });
+
+  it("shows whole minutes without a decimal", () => {
+    expect(formatVoice(3, 0.24)).toBe("Voice 3 min ≈ $0.24");
+  });
+
+  it("leaves voice out for a Worker that does not count it", () => {
+    expect(formatUsage({ ...key, spentUsd: 0, budgetUsd: 5 })).toBe("LLM $0 / $5");
   });
 });

@@ -7,10 +7,10 @@ import type { SessionDeps, VoiceSession } from "./session";
 
 /**
  * The same session contract on Deepgram's Voice Agent API: one WebSocket carries
- * Settings, PCM both ways and the events. Protocol reference:
+ * Settings, PCM both ways and the events. The socket goes to the Worker, which holds the
+ * API key and relays to Deepgram. Protocol reference:
  * https://developers.deepgram.com/docs/voice-agent-message-flow
  */
-export const DEEPGRAM_AGENT_URL = "wss://agent.deepgram.com/v1/agent/converse";
 
 /** A function the agent may call; it runs here in the page, not on Deepgram's side. */
 export interface ClientFunction {
@@ -30,7 +30,10 @@ export interface DeepgramSessionDeps extends SessionDeps {
   audio?: () => DeepgramAudio;
 }
 
-/** Managed models in Deepgram's Standard tier: no LLM or TTS keys of our own. */
+/**
+ * Managed models in Deepgram's Standard tier: no LLM or TTS keys of our own. The Worker
+ * sends these whatever the page asks for; they are here so the Settings read true.
+ */
 export const DEEPGRAM_MODELS = {
   listen: "nova-3",
   think: "gpt-4o-mini",
@@ -102,8 +105,8 @@ export class DeepgramSession implements VoiceSession {
         this.socket?.send(pcm);
         this.deps.bus.emit({ type: "audio-level", rms, at: performance.now() });
       });
-      const { token } = await this.deps.transport.deepgramToken();
-      await this.connect(token, audio);
+      const { url } = await this.deps.transport.deepgramToken();
+      await this.connect(url, audio);
     } catch (e) {
       await this.teardown();
       throw e;
@@ -133,10 +136,9 @@ export class DeepgramSession implements VoiceSession {
     if (wasRunning) this.deps.onEnded("user");
   }
 
-  private connect(token: string, audio: DeepgramAudio): Promise<void> {
+  private connect(url: string, audio: DeepgramAudio): Promise<void> {
     return new Promise((resolve, reject) => {
-      // Browsers cannot set Authorization on a WebSocket; Deepgram takes it as a subprotocol.
-      const socket = new WebSocket(DEEPGRAM_AGENT_URL, ["bearer", token]);
+      const socket = new WebSocket(url);
       socket.binaryType = "arraybuffer";
       this.socket = socket;
 

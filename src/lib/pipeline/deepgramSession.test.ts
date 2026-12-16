@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { DEEPGRAM_AGENT_URL, DeepgramSession, type ClientFunction } from "./deepgramSession";
+import { DeepgramSession, type ClientFunction } from "./deepgramSession";
 import type { DeepgramAudio } from "./deepgramAudio";
 import { SYSTEM_PROMPT } from "../persona";
 import { EventBus } from "../events";
 import type { PipelineEvent, TurnMetrics } from "../types";
+
+const PROXY_URL = "wss://worker.test/deepgram/ws?ticket=t";
 
 /** Stands in for the browser WebSocket: records what was sent, lets the test play the server. */
 class FakeSocket {
@@ -22,7 +24,7 @@ class FakeSocket {
 
   constructor(
     public url: string,
-    public protocols: string[],
+    public protocols?: string | string[],
   ) {
     FakeSocket.last = this;
   }
@@ -114,7 +116,7 @@ async function harness({ functions }: HarnessOptions = {}) {
 
   const session = new DeepgramSession({
     bus,
-    transport: { deepgramToken: async () => ({ token: "jwt-1" }) } as never,
+    transport: { deepgramToken: async () => ({ url: PROXY_URL }) } as never,
     onTurn: (m) => turns.push(m),
     onEnded: (reason, message) => ended.push({ reason, message }),
     functions,
@@ -142,18 +144,18 @@ const clock: ClientFunction = {
   run: () => "10:42",
 };
 
-test("opens the agent socket with the grant as a bearer subprotocol, not the API key", async () => {
+test("opens the socket the Worker handed out, with no credential of its own", async () => {
   const { socket } = await harness();
 
-  expect(socket.url).toBe(DEEPGRAM_AGENT_URL);
-  expect(socket.protocols).toEqual(["bearer", "jwt-1"]);
+  expect(socket.url).toBe(PROXY_URL);
+  expect(socket.protocols, "the Worker holds the Deepgram key; the page sends none").toBeUndefined();
 });
 
 test("sends Settings only after Welcome, and nothing before it", async () => {
   const audio = fakeAudio();
   const session = new DeepgramSession({
     bus: new EventBus(),
-    transport: { deepgramToken: async () => ({ token: "jwt-1" }) } as never,
+    transport: { deepgramToken: async () => ({ url: PROXY_URL }) } as never,
     onTurn: () => {},
     onEnded: () => {},
     audio: () => audio as unknown as DeepgramAudio,
@@ -188,7 +190,7 @@ test("microphone audio waits for SettingsApplied", async () => {
   const audio = fakeAudio();
   const session = new DeepgramSession({
     bus: new EventBus(),
-    transport: { deepgramToken: async () => ({ token: "jwt-1" }) } as never,
+    transport: { deepgramToken: async () => ({ url: PROXY_URL }) } as never,
     onTurn: () => {},
     onEnded: () => {},
     audio: () => audio as unknown as DeepgramAudio,
@@ -398,7 +400,7 @@ test("a socket closed during the handshake fails start and releases the micropho
   const audio = fakeAudio();
   const session = new DeepgramSession({
     bus: new EventBus(),
-    transport: { deepgramToken: async () => ({ token: "jwt-1" }) } as never,
+    transport: { deepgramToken: async () => ({ url: PROXY_URL }) } as never,
     onTurn: () => {},
     onEnded: () => {},
     audio: () => audio as unknown as DeepgramAudio,

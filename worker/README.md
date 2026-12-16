@@ -1,8 +1,8 @@
 # voice-lab token-minter
 
-Relays the ElevenLabs conversation socket and hands Deepgram grants to the client. It also proxies
-OpenAI-style chat calls to OpenRouter for the candidate's server, metered per key
-([LLM proxy](#llm-proxy-for-candidates)).
+Relays the voice conversation socket of both engines, ElevenLabs and Deepgram, and meters
+each key's voice minutes. It also proxies OpenAI-style chat calls to OpenRouter for the
+candidate's server, metered per key ([LLM proxy](#llm-proxy-for-candidates)).
 
 ## Deploy
 
@@ -12,7 +12,9 @@ There are no zones on the account, so the address will be `*.workers.dev`.
 cd worker
 wrangler secret put OPENROUTER_API_KEY   # the LLM proxy; without it /llm/ answers 503
 wrangler secret put ELEVENLABS_AGENT_ID  # the agent the conversation runs on
-wrangler secret put AGENT_TICKET_SECRET  # signs /agent/ws tickets: openssl rand -hex 32
+wrangler secret put AGENT_TICKET_SECRET  # signs /agent/ws and /deepgram/ws tickets: openssl rand -hex 32
+wrangler secret put DEEPGRAM_API_KEY     # the backup engine; without it /deepgram-token answers 503
+wrangler secret put ELEVENLABS_API_KEY   # optional: reads conversation bills for the admin list
 wrangler deploy
 ```
 
@@ -30,7 +32,12 @@ cannot fake but the Worker sets on its own upstream socket. So the agent id live
 the `ELEVENLABS_AGENT_ID` secret, and the interview key, through the ticket, is what lets
 a page talk to it. Frames and close codes pass both ways unchanged; codes that cannot be
 sent (`1005`, `1006`) become `1011`, and a refused upstream closes the page with `1011` and
-the reason. No ElevenLabs API key is involved.
+the reason. The conversation itself needs no ElevenLabs API key.
+
+A ticket carries the id of the key it was issued to (the SHA-256, never the key) and is
+signed for one socket path, so an ElevenLabs ticket does not open `/deepgram/ws` and a ticket
+cannot be moved to another key. The socket re-checks that the key is still live: revoking
+a key also stops a ticket issued a few seconds before.
 
 Merging a change under `worker/` to `main` deploys it: after CI passes,
 [`worker.yml`](../.github/workflows/worker.yml) (**Deploy Worker**) runs
@@ -54,7 +61,7 @@ Live since 13.08.2026: the namespace is bound in `wrangler.toml`.
 | | |
 |---|---|
 | `POST /admin/keys` | issue one; body `{hours, label, engine, budgetUsd}`, capped at 24h, $5 of LLM and 30 keys an hour per admin; the only answer with the full key |
-| `GET /admin/keys` | list the live ones: `id`, a masked `hint`, `spentUsd` / `budgetUsd` on the LLM proxy; never the key |
+| `GET /admin/keys` | list the live ones: `id`, a masked `hint`, `spentUsd` / `budgetUsd` on the LLM proxy, `voiceMinutes` / `voiceUsd` ([voice spend](#voice-spend)); never the key |
 | `DELETE /admin/keys/:id` | revoke immediately; `id` is the SHA-256 of the key |
 | `PATCH /admin/keys/:id` | switch the key's engine, body `{engine}`; the expiry stays |
 
@@ -122,7 +129,7 @@ After deploying, put the address you get
 `ALLOWED_ORIGINS` in `wrangler.toml` is the list of origins the Worker answers.
 Changing it needs no code edit: adjust `[vars]` and `wrangler deploy`.
 
-The candidate's endpoints (`/engine`, `/agent/token`, `/agent/ws`, `/deepgram-token`, `/llm/v1/…`) answer more:
+The candidate's endpoints (`/engine`, `/agent/token`, `/agent/ws`, `/deepgram-token`, `/deepgram/ws`, `/llm/v1/…`) answer more:
 `PREVIEW_ORIGINS`, `http://localhost` and `http://127.0.0.1` on any port (a candidate's
 dev server), and requests with no `Origin` at all (a candidate's own backend, or curl). The
 interview key is what guards them. Everything under `/admin/` answers `ALLOWED_ORIGINS`
@@ -136,7 +143,7 @@ the dashboard under Workers → `voice-lab-token-minter` → Logs, or live with
 
 `PREVIEW_ORIGINS` is where pull request previews are served. They run unreviewed code,
 so they reach only the candidate's endpoints (`/engine`, `/agent/token`, `/agent/ws`,
-`/deepgram-token`) and get `403` on everything under `/admin/`.
+`/deepgram-token`, `/deepgram/ws`) and get `403` on everything under `/admin/`.
 
 For GitHub Pages the origin is the host only (`https://<org>.github.io`), without
 the project path.
@@ -150,14 +157,42 @@ conversation, so a switch applies to the next one.
 | | |
 |---|---|
 | `POST /engine` | `{engine}` for the caller's key; keys issued before engines existed answer `elevenlabs` |
-| `POST /deepgram-token` | `{token}` — a 30-second grant from `POST /v1/auth/grant` |
+| `POST /deepgram-token` | `{url}` — `wss://<this worker>/deepgram/ws?ticket=…`, ticket valid 60 s |
+| `GET /deepgram/ws` | WebSocket upgrade; `401` without a valid ticket, then a relay to `wss://agent.deepgram.com/v1/agent/converse` |
 
 A key mints only for its own engine: `/agent/token` answers `403` to a Deepgram key and
 `/deepgram-token` to an ElevenLabs one.
 
-`DEEPGRAM_API_KEY` is a Worker secret. The grant endpoint needs a key with at least the
-Member role; a Default key gets `403` and the page reports the start as failed. The LLM and
-the voice are Deepgram-managed, so no other provider key is involved.
+`DEEPGRAM_API_KEY` is a Worker secret and goes upstream as `Authorization: Token …`; the page
+never holds a Deepgram credential. There used to be a 30-second grant instead, but with a
+grant the page talked to Deepgram directly and chose the models, so nothing capped the price
+of a minute. Now the relay rewrites the page's `Settings`: listen `nova-3`, think
+`open_ai`/`gpt-4o-mini`, speak `aura-2-thalia-en` (`DEEPGRAM_MODELS` in `agent.js`), with any
+custom `endpoint` dropped; the prompt, functions, greeting and audio format stay the page's.
+`UpdateSpeak` and `UpdateThink` would switch models mid-call, so they end it with `1008`.
+The LLM and the voice are Deepgram-managed, so no other provider key is involved.
+
+## Voice spend
+
+Both relays write each conversation into the key's `LlmBudget` object: an id, the engine,
+when it started and how long the socket was open. ElevenLabs names the conversation in its
+first message (`conversation_initiation_metadata`); Deepgram's gets a random id, since it
+bills by socket time anyway. `GET /admin/keys` turns that into `voiceMinutes` and `voiceUsd`:
+
+- **ElevenLabs** — the bill from `GET /v1/convai/conversations/{id}` once the conversation
+  is `done`: `metadata.cost_fiat` (dollars), or `metadata.cost` (credits) at the list price of
+  $0.08 per 1,000 credits ([pricing](https://elevenlabs.io/pricing/api): "Dollar prices are the
+  same on every plan", a minute of agent is 1,000 credits). Needs `ELEVENLABS_API_KEY` with
+  read access to Agents; a fetched bill is kept, so each conversation is asked about once.
+  Until then, or without the key, the minutes are estimated at $0.08.
+- **Deepgram** — socket minutes at $0.075, the Voice Agent Standard tier on pay as you go
+  ([pricing](https://deepgram.com/pricing): "Calculated on WebSocket connection time").
+  Growth is $0.068, so this is the upper bound.
+
+A conversation still open counts up to now. The numbers are for watching, not a limit: voice
+has no per-key ceiling, only the fixed models above and the token rate limits.
+
+The admin page shows `Voice 12 min ≈ $0.90 · LLM $0.42 / $5` next to each key.
 
 ## LLM proxy for candidates
 
@@ -219,7 +254,7 @@ OpenRouter refusing our own key (`401`/`402`/`403`, e.g. the account ran out of 
 reaches the candidate as `502` "tell the interviewer", so it does not read as their key or
 budget being at fault. Workers Logs has `llm_upstream_refused` for it.
 
-The admin page shows `LLM $0.42 / $5` next to each key, in red from 80%.
+The admin page shows `LLM $0.42 / $5` next to each key, in red from 80% of the LLM budget.
 
 ## Auditing the keys
 

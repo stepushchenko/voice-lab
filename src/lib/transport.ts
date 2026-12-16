@@ -13,8 +13,8 @@ export interface LlmMessage {
 export interface Transport {
   /** Socket URL of the Worker's agent proxy, with a ticket valid for about a minute. */
   agentToken(): Promise<{ url: string }>;
-  /** Short-lived Deepgram grant; it only has to be valid while the socket opens. */
-  deepgramToken(): Promise<{ token: string }>;
+  /** Socket URL of the Worker's Deepgram proxy, with a ticket valid for about a minute. */
+  deepgramToken(): Promise<{ url: string }>;
   /** Which engine this key was set to in the admin page. */
   engine(): Promise<Engine>;
 }
@@ -52,7 +52,7 @@ export function createTransport(cfg: TransportConfig, fetchImpl: FetchLike = fet
 
     deepgramToken: async () => {
       const r = await post("/deepgram-token");
-      return (await r.json()) as { token: string };
+      return (await r.json()) as { url: string };
     },
 
     engine: async () => {

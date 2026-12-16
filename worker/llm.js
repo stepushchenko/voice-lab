@@ -72,7 +72,8 @@ export function parseBudget(value) {
  * One Durable Object per key, named by the key's hash. KV cannot count — parallel
  * read-modify-writes lose updates, and it allows one write per second per key — while a
  * candidate's server easily fires several calls at once. Storage reads and writes here are
- * synchronous, so check-and-reserve is atomic. The alarm drops the tally when the key expires.
+ * synchronous, so check-and-reserve is atomic. It also keeps the key's voice sessions
+ * (voice.js). The alarm drops both when the key expires.
  */
 export class LlmBudget {
   constructor(state) {
@@ -80,10 +81,23 @@ export class LlmBudget {
   }
 
   async fetch(req) {
-    const { op, micros = 0, limitMicros = 0, expiresAt } = await req.json();
+    const { op, micros = 0, limitMicros = 0, expiresAt, session } = await req.json();
     const kv = this.storage.kv;
     const spent = kv.get("spentMicros") ?? 0;
-    if (op === "read") return Response.json({ spentMicros: spent });
+    if (op === "read") return Response.json({ spentMicros: spent, voice: kv.get("voice") ?? [] });
+
+    // Voice sessions, see voice.js. A partial record merges into the one with the same id,
+    // so a session's end may land before its start without losing either.
+    if (op === "voice") {
+      if (typeof session?.id !== "string") return Response.json({ error: "session id required" }, { status: 400 });
+      const sessions = kv.get("voice") ?? [];
+      const at = sessions.findIndex((s) => s.id === session.id);
+      if (at < 0) sessions.push(session);
+      else sessions[at] = { ...sessions[at], ...session };
+      kv.put("voice", sessions);
+      if (expiresAt) await this.storage.setAlarm(expiresAt);
+      return Response.json({ ok: true });
+    }
 
     if (op === "reserve") {
       const hold = Math.max(0, Math.round(micros));
@@ -108,7 +122,7 @@ export class LlmBudget {
   }
 }
 
-async function meter(env, tokenHash, op, args = {}) {
+export async function meter(env, tokenHash, op, args = {}) {
   const stub = env.LLM_BUDGET.get(env.LLM_BUDGET.idFromName(tokenHash));
   const r = await stub.fetch("https://budget/", {
     method: "POST",

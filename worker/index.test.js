@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import worker, { AddressGuard } from "./index.js";
+import worker, { AddressGuard, LlmBudget } from "./index.js";
+import { DEEPGRAM_USD_PER_MINUTE, ELEVENLABS_USD_PER_CREDIT, ELEVENLABS_USD_PER_MINUTE } from "./voice.js";
 import { ALERT_THRESHOLD, CODES_PER_DAY, CODES_PER_DAY_PER_ADDRESS, KEYS_PER_HOUR, MAX_TRIES } from "./guard.js";
 
 const ORIGIN = "http://localhost:5173";
@@ -378,17 +379,15 @@ describe("a pull request preview", () => {
   });
 });
 
-/** Deepgram's grant endpoint; records how it was called. */
-function stubDeepgram(status = 200) {
-  return vi.spyOn(globalThis, "fetch").mockResolvedValue(
-    new Response(JSON.stringify({ access_token: "dg-jwt", expires_in: 30 }), { status }),
-  );
+/** Deepgram is never called while minting; anything that reaches fetch is recorded. */
+function stubDeepgram() {
+  return vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
 }
 
-describe("minting a Deepgram grant", () => {
+describe("asking for the Deepgram socket", () => {
   const dg = (over = {}) => env({ DEEPGRAM_API_KEY: "dg-secret", ...over });
 
-  it("asks Deepgram for a grant with the key and hands back only the grant", async () => {
+  it("hands out a socket on this Worker and asks Deepgram for nothing", async () => {
     const fetchSpy = stubDeepgram();
     const r = await worker.fetch(
       req("/deepgram-token", { headers: { "x-vibe-token": "vibe_dg" } }),
@@ -396,13 +395,19 @@ describe("minting a Deepgram grant", () => {
     );
 
     expect(r.status).toBe(200);
-    const [url, init] = fetchSpy.mock.calls[0];
-    expect(String(url)).toBe("https://api.deepgram.com/v1/auth/grant");
-    expect(init.method).toBe("POST");
-    expect(init.headers.authorization).toBe("Token dg-secret");
     const text = await r.text();
-    expect(JSON.parse(text)).toEqual({ token: "dg-jwt" });
+    expect(JSON.parse(text).url).toMatch(/^wss:\/\/worker\.test\/deepgram\/ws\?ticket=./);
+    expect(JSON.parse(text).token, "no grant: with one the page would choose the models").toBeUndefined();
     expect(text, "the API key never leaves the Worker").not.toContain("dg-secret");
+    expect(fetchSpy, "the grant endpoint is gone").not.toHaveBeenCalled();
+  });
+
+  it("names the key in the ticket by its id, never the key itself", async () => {
+    stubDeepgram();
+    const r = await worker.fetch(req("/deepgram-token", { headers: { "x-vibe-token": "vibe_dg" } }), dg());
+    const ticket = new URL((await r.json()).url).searchParams.get("ticket");
+    expect(ticket.split(".")[2]).toBe(await sha256("vibe_dg"));
+    expect(ticket).not.toContain("vibe_dg");
   });
 
   it("accepts a live issued key", async () => {
@@ -412,31 +417,18 @@ describe("minting a Deepgram grant", () => {
     expect(r.status).toBe(200);
   });
 
-  it("refuses a caller without a key before spending anything", async () => {
-    const fetchSpy = stubDeepgram();
+  it("refuses a caller without a key", async () => {
     const r = await worker.fetch(req("/deepgram-token", { headers: { "x-vibe-token": "vibe_gone" } }), dg());
     expect(r.status).toBe(401);
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("says Deepgram is not configured rather than calling it without a key", async () => {
-    const fetchSpy = stubDeepgram();
+  it("says which secret is missing rather than handing out a socket that cannot connect", async () => {
     const r = await worker.fetch(
       req("/deepgram-token", { headers: { "x-vibe-token": "vibe_dg" } }),
       env(),
     );
     expect(r.status).toBe(503);
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  it("reports an upstream refusal as a gateway error", async () => {
-    stubDeepgram(403);
-    const r = await worker.fetch(
-      req("/deepgram-token", { headers: { "x-vibe-token": "vibe_dg" } }),
-      dg(),
-    );
-    expect(r.status).toBe(502);
-    expect((await r.json()).status).toBe(403);
+    expect((await r.json()).error).toContain("DEEPGRAM_API_KEY");
   });
 });
 
@@ -647,6 +639,104 @@ describe("listing and revoking", () => {
 
     const after = await worker.fetch(req("/agent/token", { headers: { "x-vibe-token": "vibe_abc" } }), e);
     expect(after.status).toBe(401);
+  });
+});
+
+describe("voice spending in the admin list", () => {
+  /** LlmBudget namespace double, one real object per key id. */
+  function fakeBudgets() {
+    const objects = new Map();
+    return {
+      idFromName: (name) => name,
+      get: (name) => {
+        if (!objects.has(name)) {
+          const data = new Map();
+          objects.set(name, new LlmBudget({
+            storage: { kv: { get: (k) => data.get(k), put: (k, v) => void data.set(k, v) }, setAlarm: async () => {} },
+          }));
+        }
+        const object = objects.get(name);
+        return { fetch: (url, init) => object.fetch(new Request(url, init)) };
+      },
+    };
+  }
+
+  /** What the relays would have written for this key. */
+  async function recorded(e, token, ...sessions) {
+    const meter = e.LLM_BUDGET.get(await sha256(token));
+    for (const session of sessions) {
+      await meter.fetch("https://budget/", { method: "POST", body: JSON.stringify({ op: "voice", session }) });
+    }
+  }
+
+  /** ElevenLabs' conversation endpoint; `bills` by conversation id. */
+  function stubConversations(bills) {
+    return vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const id = String(url).split("/").pop();
+      if (!bills[id]) return new Response("{}", { status: 404 });
+      expect(new Headers(init.headers).get("xi-api-key")).toBe("el-key");
+      return new Response(JSON.stringify(bills[id]));
+    });
+  }
+
+  async function listed(e) {
+    const r = await worker.fetch(req("/admin/keys", { method: "GET", headers: await signIn(e.KEYS) }), e);
+    return (await r.json()).keys[0];
+  }
+
+  const keyEnv = () => env({ KEYS: fakeKv({ "key:vibe_voice": live({ engine: "elevenlabs" }) }), LLM_BUDGET: fakeBudgets() });
+
+  it("takes ElevenLabs' dollar cost and length once the conversation is over", async () => {
+    const e = keyEnv();
+    await recorded(e, "vibe_voice", { id: "conv_a", engine: "elevenlabs", startedAt: 1, ms: 50_000 });
+    stubConversations({ conv_a: { status: "done", metadata: { cost: 900, cost_fiat: 0.0912, call_duration_secs: 60 } } });
+    expect(await listed(e)).toMatchObject({ voiceMinutes: 1, voiceUsd: 0.0912 });
+  });
+
+  it("turns credits into dollars at the list price when there is no dollar cost", async () => {
+    const e = keyEnv();
+    await recorded(e, "vibe_voice", { id: "conv_b", engine: "elevenlabs", startedAt: 1, ms: 120_000 });
+    stubConversations({ conv_b: { status: "done", metadata: { cost: 2000, call_duration_secs: 120 } } });
+    expect((await listed(e)).voiceUsd).toBeCloseTo(2000 * ELEVENLABS_USD_PER_CREDIT, 6);
+  });
+
+  it("estimates a conversation ElevenLabs has not billed yet at the list price per minute", async () => {
+    const e = keyEnv();
+    await recorded(e, "vibe_voice", { id: "conv_c", engine: "elevenlabs", startedAt: 1, ms: 180_000 });
+    stubConversations({ conv_c: { status: "processing", metadata: {} } });
+    expect(await listed(e)).toMatchObject({ voiceMinutes: 3, voiceUsd: 3 * ELEVENLABS_USD_PER_MINUTE });
+  });
+
+  it("asks ElevenLabs for a bill only once", async () => {
+    const e = keyEnv();
+    await recorded(e, "vibe_voice", { id: "conv_d", engine: "elevenlabs", startedAt: 1, ms: 60_000 });
+    const fetchSpy = stubConversations({ conv_d: { status: "done", metadata: { cost_fiat: 0.1 } } });
+    await listed(e);
+    await listed(e);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("prices Deepgram by socket time, and adds both engines up", async () => {
+    const e = keyEnv();
+    await recorded(e, "vibe_voice",
+      { id: "dg-1", engine: "deepgram", startedAt: 1, ms: 240_000 },
+      { id: "conv_e", engine: "elevenlabs", startedAt: 1, ms: 60_000 });
+    stubConversations({ conv_e: { status: "done", metadata: { cost_fiat: 0.1, call_duration_secs: 60 } } });
+    const key = await listed(e);
+    expect(key.voiceMinutes).toBe(5);
+    expect(key.voiceUsd).toBeCloseTo(4 * DEEPGRAM_USD_PER_MINUTE + 0.1, 6);
+  });
+
+  it("counts a conversation still going up to now", async () => {
+    const e = keyEnv();
+    const now = Date.now();
+    await recorded(e, "vibe_voice", { id: "dg-live", engine: "deepgram", startedAt: now - 60_000 });
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    expect((await listed(e)).voiceMinutes).toBe(1);
+  });
+
+  it("reports zero for a key that has not talked", async () => {
+    expect(await listed(keyEnv())).toMatchObject({ voiceMinutes: 0, voiceUsd: 0 });
   });
 });
 
@@ -919,7 +1009,7 @@ describe("limits on spending minutes", () => {
 });
 
 describe("a key reaches only its own engine", () => {
-  it("will not mint a Deepgram grant for an ElevenLabs key", async () => {
+  it("will not hand a Deepgram socket to an ElevenLabs key", async () => {
     const fetchSpy = stubDeepgram();
     const e = env({ DEEPGRAM_API_KEY: "dg-secret" });
     const r = await worker.fetch(req("/deepgram-token", { headers: { "x-vibe-token": "vibe_el" } }), e);
@@ -1380,7 +1470,7 @@ describe("the deployed origin list", () => {
     expect(r.status).toBe(200);
   });
 
-  it.each(["/agent/token", "/agent/ws", "/engine", "/deepgram-token"])(
+  it.each(["/agent/token", "/agent/ws", "/engine", "/deepgram-token", "/deepgram/ws"])(
     "confirms the preflight for a local dev server on %s",
     async (path) => {
       const r = await worker.fetch(req(path, { method: "OPTIONS", origin: "http://localhost:5173" }), deployed());

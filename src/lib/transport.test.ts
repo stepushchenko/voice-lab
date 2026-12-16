@@ -22,9 +22,9 @@ test("surfaces a rejected token instead of returning nothing", async () => {
   await expect(createTransport(config, fetchImpl).agentToken()).rejects.toThrow(/401/);
 });
 
-test("asks the Worker for a Deepgram grant with the client token", async () => {
+test("asks the Worker for the Deepgram socket with the client token", async () => {
   const fetchImpl = vi.fn().mockResolvedValue(
-    new Response(JSON.stringify({ token: "dg-jwt" }), { status: 200 }),
+    new Response(JSON.stringify({ url: "wss://worker.test/deepgram/ws?ticket=t" }), { status: 200 }),
   );
 
   const out = await createTransport(config, fetchImpl).deepgramToken();
@@ -32,7 +32,7 @@ test("asks the Worker for a Deepgram grant with the client token", async () => {
   const [url, init] = fetchImpl.mock.calls[0];
   expect(String(url)).toBe("https://worker.test/deepgram-token");
   expect(init.headers["x-vibe-token"]).toBe("vibe");
-  expect(out).toEqual({ token: "dg-jwt" });
+  expect(out).toEqual({ url: "wss://worker.test/deepgram/ws?ticket=t" });
 });
 
 test("reads the engine, falling back to ElevenLabs on anything it does not know", async () => {

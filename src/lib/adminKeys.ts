@@ -21,6 +21,9 @@ export interface InterviewKey {
   /** Dollars the key may spend through the Worker's LLM proxy, and has spent so far. */
   budgetUsd?: number;
   spentUsd?: number;
+  /** Conversations through the Worker's voice relays: minutes, and dollars as billed or estimated. */
+  voiceMinutes?: number;
+  voiceUsd?: number;
 }
 
 /** What issuing returns: the only answer that carries the full key, to hand to the candidate. */
@@ -140,6 +143,16 @@ export function formatSpend(spentUsd: number | undefined, budgetUsd: number | un
   const dollars = (usd: number) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
   return `LLM ${dollars(spentUsd ?? 0)} / ${dollars(budgetUsd)}`;
 }
+
+/** "Voice 12 min ≈ $0.90": approximate, since a call still going is priced at list rate. */
+export function formatVoice(minutes: number | undefined, usd: number | undefined): string {
+  if (minutes === undefined || usd === undefined) return "";
+  return `Voice ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} min ≈ $${usd.toFixed(2)}`;
+}
+
+/** Everything the key has spent, on one line. */
+export const formatUsage = (k: InterviewKey) =>
+  [formatVoice(k.voiceMinutes, k.voiceUsd), formatSpend(k.spentUsd, k.budgetUsd)].filter(Boolean).join(" · ");
 
 /** Spent enough that the next few calls may be refused: worth a glance mid-interview. */
 export const nearBudget = (spentUsd = 0, budgetUsd?: number) =>

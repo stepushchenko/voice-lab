@@ -57,6 +57,16 @@ export async function storedKeys(env) {
   return [...fromCurrent, ...fromLegacy];
 }
 
+/** liveKey for a caller who holds only the id, e.g. through a socket ticket. */
+export async function liveKeyById(id, env) {
+  if (!id || !env.KEYS) return null;
+  const name = await keyNameById(id, env);
+  const raw = name && (await env.KEYS.get(name));
+  if (!raw) return null;
+  const record = JSON.parse(raw);
+  return record.expiresAt > Date.now() ? { id, record } : null;
+}
+
 /** The KV name of the key whose id this is, or null. */
 export async function keyNameById(id, env) {
   if ((await env.KEYS.get(keyName(id))) !== null) return keyName(id);
