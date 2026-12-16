@@ -21,7 +21,7 @@ export const ELEVENLABS_USD_PER_MINUTE = 0.08;
 export const DEEPGRAM_USD_PER_MINUTE = 0.075;
 
 /** Deepgram ceiling per key; ElevenLabs spend does not count towards it. */
-export const VOICE_BUDGET_USD = 15;
+export const VOICE_BUDGET_USD = 5;
 export const CAPPED_ENGINE = "deepgram";
 /** Per key, both engines: the provider accounts allow only so many conversations at once. */
 export const MAX_OPEN_SESSIONS = 2;

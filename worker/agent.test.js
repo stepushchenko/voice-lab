@@ -528,7 +528,7 @@ describe("the voice budget of a key", () => {
     expect((await r.json()).error).toBe(VOICE_BUDGET_REASON);
   });
 
-  it("ElevenLabs has no ceiling: a key far past $15 of it still gets a conversation", async () => {
+  it("ElevenLabs has no ceiling: a key far past the Deepgram ceiling on it still gets a conversation", async () => {
     const e = env();
     await recorded(e, "vibe_el", { id: "el-big", engine: "elevenlabs", startedAt: 1, ms: 600_000, costUsd: 40 });
     const r = await ask("/agent/token", "vibe_el", e);
@@ -567,7 +567,7 @@ describe("the voice budget of a key", () => {
     expect(JSON.parse(log.mock.calls[0][0]).reason).toBe("voice_budget_exhausted");
   });
 
-  it("the Deepgram relay closes once the key's voice reaches $15", async () => {
+  it("the Deepgram relay closes once the key's Deepgram reaches the ceiling", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const e = env();
     // A minute of Deepgram left.

@@ -761,7 +761,7 @@ describe("voice spending in the admin list", () => {
   });
 
   it("lists the voice budget next to the spend, so the page can show how close a key is", async () => {
-    expect((await listed(keyEnv())).voiceBudgetUsd).toBe(15);
+    expect((await listed(keyEnv())).voiceBudgetUsd).toBe(5);
   });
 });
 

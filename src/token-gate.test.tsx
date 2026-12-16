@@ -133,7 +133,7 @@ describe("a key whose voice budget is spent", () => {
   });
 
   test("the Worker's close reason is not reworded as an engine outage", () => {
-    const closed = new Error("This key has used its voice budget of $15. Ask the interviewer for a new key.");
+    const closed = new Error("This key has used its Deepgram voice budget of $5. Ask the interviewer for a new key.");
     expect(startFailureMessage(closed, "deepgram")).toMatch(/voice budget/i);
   });
 });
