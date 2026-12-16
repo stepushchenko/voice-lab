@@ -1,6 +1,5 @@
 /**
  * How far the mouth should be open, 0..1, from the spectrum of the audio playing.
- * Band choice and why not plain loudness: docs/mouth.md
  *
  * Shared by the live session and by the bench, so both read the same number from
  * the same audio — a bench that measured loudness its own way would agree with

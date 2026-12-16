@@ -5,7 +5,7 @@ import { EventBus } from "../lib/events";
 import type { StageName } from "../lib/types";
 
 /**
- * Guardrail for the CLAUDE.md rule: high-frequency data lives in refs. We count
+ * Guardrail for the rule that high-frequency data lives in refs. We count
  * calls to the Waterfall function itself — a setState inside it re-renders that
  * component, not a wrapper, so the counter has to sit on the component.
  */

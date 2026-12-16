@@ -109,8 +109,8 @@ class_name = "AddressGuard"
 tag = "v1"
 new_sqlite_classes = ["AddressGuard"]
 
-# One object per interview key: dollars spent through the LLM proxy, charged atomically
-# and dropped when the key expires — see llm.js.
+# One object per interview key: dollars spent through the LLM proxy, charged atomically,
+# and the key's voice sessions; dropped when the key expires — see llm.js and voice.js.
 [[durable_objects.bindings]]
 name = "LLM_BUDGET"
 class_name = "LlmBudget"

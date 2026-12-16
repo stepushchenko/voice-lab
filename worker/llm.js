@@ -6,6 +6,9 @@
 
 import { clientIp, withinLimit } from "./signin.js";
 import { liveKey } from "./keys.js";
+import { meter } from "./meter.js";
+import { STALE_MS, mayStillReport, openVoiceSession, recordVoiceSession } from "./voice.js";
+import { noteActivity, recordActivity } from "./activity.js";
 
 export const LLM_PATHS = ["/llm/v1/chat/completions", "/llm/v1/models"];
 
@@ -72,7 +75,9 @@ export function parseBudget(value) {
  * One Durable Object per key, named by the key's hash. KV cannot count — parallel
  * read-modify-writes lose updates, and it allows one write per second per key — while a
  * candidate's server easily fires several calls at once. Storage reads and writes here are
- * synchronous, so check-and-reserve is atomic. The alarm drops the tally when the key expires.
+ * synchronous, so check-and-reserve is atomic. It also keeps the key's voice sessions and
+ * spent socket tickets (voice.js). The alarm drops all of it once the key has expired and no
+ * conversation is running.
  */
 export class LlmBudget {
   constructor(state) {
@@ -80,16 +85,41 @@ export class LlmBudget {
   }
 
   async fetch(req) {
-    const { op, micros = 0, limitMicros = 0, expiresAt } = await req.json();
+    const body = await req.json();
+    const { op, micros = 0, limitMicros = 0, expiresAt, session } = body;
     const kv = this.storage.kv;
     const spent = kv.get("spentMicros") ?? 0;
-    if (op === "read") return Response.json({ spentMicros: spent });
+    // Any op may carry it; the recheck of a running conversation sends it with the session.
+    if (body.activity) recordActivity(kv, body.activity);
+    if (op === "read") {
+      return Response.json({
+        spentMicros: spent, voice: kv.get("voice") ?? [], voiceClosed: kv.get("voiceClosed"), activity: kv.get("activity"),
+      });
+    }
+
+    if (op === "activity") {
+      if (expiresAt) await this.armAlarm(expiresAt);
+      return Response.json({ ok: true });
+    }
+
+    if (op === "open") {
+      const opened = openVoiceSession(kv, body);
+      if (expiresAt) await this.armAlarm(expiresAt);
+      return Response.json(opened);
+    }
+
+    if (op === "voice") {
+      if (typeof session?.id !== "string") return Response.json({ error: "session id required" }, { status: 400 });
+      const ok = recordVoiceSession(kv, session);
+      if (expiresAt) await this.armAlarm(expiresAt);
+      return Response.json({ ok });
+    }
 
     if (op === "reserve") {
       const hold = Math.max(0, Math.round(micros));
       if (spent + hold > limitMicros) return Response.json({ ok: false, spentMicros: spent });
       kv.put("spentMicros", spent + hold);
-      if (expiresAt) await this.storage.setAlarm(expiresAt);
+      if (expiresAt) await this.armAlarm(expiresAt);
       return Response.json({ ok: true, spentMicros: spent + hold });
     }
 
@@ -103,18 +133,21 @@ export class LlmBudget {
     return Response.json({ error: "unknown op" }, { status: 400 });
   }
 
+  /** Never pulls the alarm in: past the expiry it is already set to recheck a running conversation. */
+  async armAlarm(expiresAt) {
+    const current = await this.storage.getAlarm();
+    if (current === null || current < expiresAt) await this.storage.setAlarm(expiresAt);
+  }
+
+  /** A conversation that may still report keeps the record, or its spend would start again from zero. */
   async alarm() {
+    const now = Date.now();
+    if (mayStillReport(this.storage.kv.get("voice") ?? [], now)) {
+      await this.storage.setAlarm(now + STALE_MS);
+      return;
+    }
     await this.storage.deleteAll();
   }
-}
-
-async function meter(env, tokenHash, op, args = {}) {
-  const stub = env.LLM_BUDGET.get(env.LLM_BUDGET.idFromName(tokenHash));
-  const r = await stub.fetch("https://budget/", {
-    method: "POST",
-    body: JSON.stringify({ op, ...args }),
-  });
-  return r.json();
 }
 
 /** What the key has spent so far, in dollars; 0 where no meter is bound. */
@@ -221,6 +254,7 @@ export async function handleLlm(req, env, ctx, { path, json, refuse }) {
 
   if (path === "/llm/v1/models") {
     if (req.method !== "GET") return json(failure("method not allowed", "invalid_request_error"), 405);
+    noteActivity(env, ctx, live, "llm");
     return json({ object: "list", data: allowedModels(env).map((id) => ({ id, object: "model" })) });
   }
   if (req.method !== "POST") return json(failure("method not allowed", "invalid_request_error"), 405);
@@ -248,6 +282,7 @@ export async function handleLlm(req, env, ctx, { path, json, refuse }) {
     micros: hold,
     limitMicros: toMicros(budget),
     expiresAt: record.expiresAt,
+    activity: "llm",
   });
   if (!reserved.ok) {
     const spent = toUsd(reserved.spentMicros);

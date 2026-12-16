@@ -124,6 +124,20 @@ test("an unrecognised failure is passed through rather than swallowed", () => {
   );
 });
 
+describe("a key whose voice budget is spent", () => {
+  test.each(["elevenlabs", "deepgram"] as const)("on %s, a 402 for the socket says so", (engine) => {
+    const path = engine === "deepgram" ? "/deepgram-token" : "/agent/token";
+    const msg = startFailureMessage(new WorkerError(path, 402), engine);
+    expect(msg).toMatch(/voice budget/i);
+    expect(msg).toMatch(/new key/i);
+  });
+
+  test("the Worker's close reason is not reworded as an engine outage", () => {
+    const closed = new Error("This key has used its Deepgram voice budget of $5. Ask the interviewer for a new key.");
+    expect(startFailureMessage(closed, "deepgram")).toMatch(/voice budget/i);
+  });
+});
+
 describe("start failures on the backup engine", () => {
   test("a 401 from the Worker says the access token was not accepted", () => {
     const msg = startFailureMessage(new WorkerError("/deepgram-token", 401), "deepgram");

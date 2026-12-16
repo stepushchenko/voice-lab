@@ -2,8 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AdminUnauthorized,
   createAdminClient,
+  formatActivity,
   formatRemaining,
   formatSpend,
+  formatUsage,
+  formatVoice,
+  nearAnyBudget,
   nearBudget,
   requestCode,
   verifyCode,
@@ -129,5 +133,72 @@ describe("LLM spending", () => {
 
   it("flags a key at four fifths of its budget, not before", () => {
     expect([nearBudget(3.99, 5), nearBudget(4, 5)]).toEqual([false, true]);
+  });
+});
+
+describe("voice spending", () => {
+  const key = { id: "k", hint: "vibe_…", label: "", engine: "elevenlabs" as const, issuedAt: 0, expiresAt: 0 };
+
+  it("puts voice minutes and dollars before the LLM budget", () => {
+    expect(formatUsage({ ...key, voiceMinutes: 12.4, voiceUsd: 0.9921, spentUsd: 0.42, budgetUsd: 5 }))
+      .toBe("Voice 12.4 min ≈ $0.99 · LLM $0.42 / $5");
+  });
+
+  it("shows the ceiling against Deepgram alone, since ElevenLabs has none", () => {
+    expect(formatUsage({
+      ...key, voiceMinutes: 12, voiceUsd: 0.9, deepgramUsd: 0.3, voiceBudgetUsd: 5, spentUsd: 0.42, budgetUsd: 5,
+    })).toBe("Voice 12 min ≈ $0.90 · Deepgram $0.30 / $5 · LLM $0.42 / $5");
+  });
+
+  it("flags a key near its Deepgram budget even when its LLM spend is low", () => {
+    expect(nearAnyBudget({ ...key, deepgramUsd: 4, voiceBudgetUsd: 5, spentUsd: 0, budgetUsd: 5 })).toBe(true);
+    expect(nearAnyBudget({ ...key, deepgramUsd: 3.9, voiceBudgetUsd: 5, spentUsd: 0, budgetUsd: 5 })).toBe(false);
+  });
+
+  it("does not flag a key for ElevenLabs spend, which has no ceiling", () => {
+    expect(nearAnyBudget({ ...key, voiceUsd: 40, deepgramUsd: 0, voiceBudgetUsd: 5, spentUsd: 0, budgetUsd: 5 }))
+      .toBe(false);
+  });
+
+  it("says when the Worker could not read the voice meter", () => {
+    expect(formatUsage({ ...key, voiceUnavailable: true, voiceBudgetUsd: 5, spentUsd: 0, budgetUsd: 5 }))
+      .toBe("Voice usage unavailable · LLM $0 / $5");
+  });
+
+  it("shows whole minutes without a decimal", () => {
+    expect(formatVoice(3, 0.24)).toBe("Voice 3 min ≈ $0.24");
+  });
+
+  it("leaves voice out for a Worker that does not count it", () => {
+    expect(formatUsage({ ...key, spentUsd: 0, budgetUsd: 5 })).toBe("LLM $0 / $5");
+  });
+});
+
+describe("last activity of a key", () => {
+  const key = { id: "k", hint: "vibe_…", label: "", engine: "elevenlabs" as const, issuedAt: 0, expiresAt: 0 };
+  const now = 1_000_000_000;
+
+  it("says how long ago the key was used, and for what", () => {
+    expect(formatActivity({ ...key, lastActivityAt: now - 3 * 60_000, lastActivityKind: "llm" }, now))
+      .toBe("active 3 min ago · LLM");
+    expect(formatActivity({ ...key, lastActivityAt: now - 95 * 60_000, lastActivityKind: "deepgram" }, now))
+      .toBe("active 1h 35m ago · Deepgram");
+    expect(formatActivity({ ...key, lastActivityAt: now - 10_000, lastActivityKind: "elevenlabs" }, now))
+      .toBe("active just now · ElevenLabs");
+  });
+
+  it("shows a conversation running now ahead of the last activity", () => {
+    expect(formatActivity({
+      ...key, lastActivityAt: now - 20_000, lastActivityKind: "llm", conversationEngine: "elevenlabs",
+    }, now)).toBe("in a conversation now · ElevenLabs");
+  });
+
+  it("says a key was never used", () => {
+    expect(formatActivity({ ...key, lastActivityAt: null, lastActivityKind: null, conversationEngine: null }, now))
+      .toBe("not used yet");
+  });
+
+  it("shows nothing for a Worker that does not report activity", () => {
+    expect(formatActivity(key, now)).toBe("");
   });
 });

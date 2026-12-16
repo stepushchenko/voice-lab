@@ -28,6 +28,10 @@ export function startFailureMessage(e: unknown, engine: Engine = "elevenlabs"): 
   if (name === "NotFoundError") {
     return "No microphone found. Connect one and start again.";
   }
+  // The Worker answers a spent voice budget with 402 for a ticket and a close reason on the socket.
+  if ((e instanceof WorkerError && e.status === 402) || /voice budget/i.test(raw)) {
+    return "This key has used its voice budget. Ask the interviewer for a new key.";
+  }
   // Past the microphone, the backup engine fails on our key or on a service it depends on:
   // a Worker 502 or a dropped socket is not the visitor's token.
   if (engine === "deepgram") {

@@ -9,7 +9,6 @@ export type AgentSessionDeps = SessionDeps;
 
 /**
  * Translates ElevenLabs Agents events into the stage stream the scene draws.
- * Stage mapping and turn boundaries: docs/pipeline.md
  */
 /** Detector score above which the vad lane counts as open. */
 const VAD_SPEECH = 0.5;

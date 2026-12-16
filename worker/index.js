@@ -3,9 +3,17 @@ import {
   clientIp, withinLimit, sha256,
 } from "./signin.js";
 import { guard } from "./guard.js";
+import { noteActivity } from "./activity.js";
 import { LLM_PATHS, MAX_BUDGET_USD, budgetUsdOf, handleLlm, parseBudget, spentUsd } from "./llm.js";
-import { AGENT_SOCKET_PATH, agentConfigMissing, handleAgentSocket, issueTicket, socketUrl } from "./agent.js";
+import {
+  AGENT_SOCKET_PATH, DEEPGRAM_SOCKET_PATH, agentConfigMissing, deepgramConfigMissing,
+  handleAgentSocket, handleDeepgramSocket, issueTicket, socketUrl,
+} from "./agent.js";
 import { keyHint, keyName, keyNameById, liveKey, storedKeys } from "./keys.js";
+import {
+  CAPPED_ENGINE, VOICE_BUDGET_REASON, VOICE_BUDGET_USD, VOICE_METER_UNAVAILABLE, meterError,
+  voiceLeftForNewConversation, voiceUsage,
+} from "./voice.js";
 
 export { AddressGuard } from "./guard.js";
 export { LlmBudget } from "./llm.js";
@@ -20,7 +28,9 @@ export { LlmBudget } from "./llm.js";
  * We echo the request Origin back instead of writing `*`, so `Vary: Origin` is
  * mandatory: without it a CDN can serve a cached header to a different origin.
  */
-const CANDIDATE_PATHS = ["/engine", "/agent/token", AGENT_SOCKET_PATH, "/deepgram-token", ...LLM_PATHS];
+const CANDIDATE_PATHS = [
+  "/engine", "/agent/token", AGENT_SOCKET_PATH, "/deepgram-token", DEEPGRAM_SOCKET_PATH, ...LLM_PATHS,
+];
 
 const originList = (value) => (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -102,10 +112,15 @@ const DEFAULT_ENGINE = "elevenlabs";
 
 const engineOf = (value) => (ENGINES.includes(value) ? value : DEFAULT_ENGINE);
 
-/** The engine a live interview key is set to, or null for a stranger. */
+/** The id and engine of a live interview key, or null for a stranger. */
 async function caller(token, env) {
   const live = await liveKey(token, env);
-  return live && { engine: engineOf(live.record.engine) };
+  return live && { id: live.id, record: live.record, engine: engineOf(live.record.engine) };
+}
+
+/** Not a provider token but a ticket for our own socket (agent.js), naming the key it is for. */
+async function ticketUrl(req, env, keyId, path) {
+  return socketUrl(req.url, await issueTicket(env.AGENT_TICKET_SECRET, keyId, path), path);
 }
 
 /** Which engine each paid endpoint spends, so a key only reaches the one it is set to. */
@@ -199,6 +214,11 @@ async function listInterviewKeys(env, json) {
         budgetUsd: budgetUsdOf(stored),
         // One meter failing must not take the whole list down with it.
         spentUsd: await spentUsd(env, id).catch(() => undefined),
+        ...(await voiceUsage(env, id).catch((error) => {
+          meterError("voice_meter_unreadable", { keyId: id, detail: String(error?.message ?? error) });
+          return { voiceUnavailable: true };
+        })),
+        voiceBudgetUsd: VOICE_BUDGET_USD,
       };
     }),
   );
@@ -284,8 +304,9 @@ export default {
       return handleLlm(req, env, ctx, { path, json, refuse: (reason) => logRefusal(reason, req, path) });
     }
 
-    if (path === AGENT_SOCKET_PATH) {
-      return handleAgentSocket(req, env, {
+    if (path === AGENT_SOCKET_PATH || path === DEEPGRAM_SOCKET_PATH) {
+      const handle = path === AGENT_SOCKET_PATH ? handleAgentSocket : handleDeepgramSocket;
+      return handle(req, env, ctx, {
         json,
         refuse,
         log: (reason, extra) => logRefusal(reason, req, path, extra),
@@ -315,29 +336,26 @@ export default {
     // Asked before every conversation, so a switch in the admin page applies to the next one.
     if (path === "/engine") return json({ engine: who.engine });
 
-    // Not a token from ElevenLabs but a ticket for our own socket (agent.js): the agent id
-    // never reaches the page, and the agent only answers the Origin the Worker sets.
+    if (who.engine === CAPPED_ENGINE) {
+      const leftUsd = await voiceLeftForNewConversation(env, who.id, who.engine);
+      if (leftUsd === undefined) return refuse("voice_meter_unavailable", 503, VOICE_METER_UNAVAILABLE);
+      if (leftUsd <= 0) return refuse("voice_budget_exhausted", 402, VOICE_BUDGET_REASON);
+    }
+
+    // The agent id never reaches the page, and the agent only answers the Origin the Worker sets.
     if (path === "/agent/token") {
       const missing = agentConfigMissing(env);
       if (missing) return refuse("agent_not_configured", 503, `agent proxy not configured: ${missing} is not set`);
-      return json({ url: socketUrl(req.url, await issueTicket(env.AGENT_TICKET_SECRET)) });
+      noteActivity(env, ctx, who, "elevenlabs");
+      return json({ url: await ticketUrl(req, env, who.id, AGENT_SOCKET_PATH) });
     }
 
-    // Deepgram's grant lives 30 seconds and is only checked when the socket opens, so it
-    // can reach the browser; the API key itself never leaves the Worker.
+    // No Deepgram grant any more: with one the page picked the models and so the price.
     if (path === "/deepgram-token") {
-      if (!env.DEEPGRAM_API_KEY) return json({ error: "deepgram not configured" }, 503);
-      const r = await fetch("https://api.deepgram.com/v1/auth/grant", {
-        method: "POST",
-        headers: {
-          authorization: `Token ${env.DEEPGRAM_API_KEY}`,
-          "content-type": "application/json",
-        },
-        body: "{}",
-      });
-      if (!r.ok) return json({ error: "upstream failed", status: r.status }, 502);
-      const body = await r.json();
-      return json({ token: body.access_token });
+      const missing = deepgramConfigMissing(env);
+      if (missing) return refuse("deepgram_not_configured", 503, `deepgram proxy not configured: ${missing} is not set`);
+      noteActivity(env, ctx, who, "deepgram");
+      return json({ url: await ticketUrl(req, env, who.id, DEEPGRAM_SOCKET_PATH) });
     }
 
     return json({ error: "not found" }, 404);

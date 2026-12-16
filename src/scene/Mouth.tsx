@@ -7,7 +7,7 @@ import { shapeOf } from "../lib/mouthShape";
 /**
  * The character articulating the reply, driven by the sound actually leaving the
  * speaker. Which frame and when: `mouthFrame.ts`. Which sprites exist and in what
- * order they open: `mouthFrames.ts`. Invariants: docs/mouth.md
+ * order they open: `mouthFrames.ts`.
  */
 
 /** The spectrum of the audio playing right now, or null when nothing is. */

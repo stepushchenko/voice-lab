@@ -48,7 +48,7 @@ function toPcm16(samples: Float32Array): { pcm: ArrayBuffer; rms: number } {
 
 /**
  * Microphone and speaker on ONE AudioContext: browser echo cancellation only covers
- * output from the same context, otherwise the agent hears itself (docs/pipeline.md).
+ * output from the same context, otherwise the agent hears itself.
  */
 export function createBrowserAudio(): DeepgramAudio {
   const ctx = new AudioContext();

@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AdminUnauthorized,
   createAdminClient,
+  formatActivity,
   formatRemaining,
-  formatSpend,
-  nearBudget,
+  formatUsage,
+  nearAnyBudget,
   requestCode,
   verifyCode,
   type InterviewKey,
@@ -71,11 +72,17 @@ export function Admin() {
     };
   }, [refresh]);
 
+  // The list is fetched again too, or a key's activity would show what it was at sign-in.
   useEffect(() => {
-    if (!authed) return;
-    const id = setInterval(() => setNow(Date.now()), 60_000);
+    if (!authed || !session) return;
+    const id = setInterval(() => {
+      setNow(Date.now());
+      refresh(session).catch((e) => {
+        if (e instanceof AdminUnauthorized) setAuthed(false);
+      });
+    }, 60_000);
     return () => clearInterval(id);
-  }, [authed]);
+  }, [authed, session, refresh]);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -297,9 +304,10 @@ export function Admin() {
                   <span className="admin-who">{k.label || "unnamed"}</span>
                   <code className="admin-token">{k.hint}</code>
                   <span className="admin-left">{formatRemaining(k.expiresAt, now)}</span>
-                  <span className="admin-spend" data-near={nearBudget(k.spentUsd, k.budgetUsd)}>
-                    {formatSpend(k.spentUsd, k.budgetUsd)}
+                  <span className="admin-spend" data-near={nearAnyBudget(k)}>
+                    {formatUsage(k)}
                   </span>
+                  <span className="admin-activity">{formatActivity(k, now)}</span>
                   <span className="admin-engine" data-engine={k.engine}>
                     {ENGINE_LABEL[k.engine]}
                   </span>
