@@ -3,6 +3,7 @@ import {
   clientIp, withinLimit, sha256,
 } from "./signin.js";
 import { guard } from "./guard.js";
+import { noteActivity } from "./activity.js";
 import { LLM_PATHS, MAX_BUDGET_USD, budgetUsdOf, handleLlm, parseBudget, spentUsd } from "./llm.js";
 import {
   AGENT_SOCKET_PATH, DEEPGRAM_SOCKET_PATH, agentConfigMissing, deepgramConfigMissing,
@@ -114,7 +115,7 @@ const engineOf = (value) => (ENGINES.includes(value) ? value : DEFAULT_ENGINE);
 /** The id and engine of a live interview key, or null for a stranger. */
 async function caller(token, env) {
   const live = await liveKey(token, env);
-  return live && { id: live.id, engine: engineOf(live.record.engine) };
+  return live && { id: live.id, record: live.record, engine: engineOf(live.record.engine) };
 }
 
 /** Not a provider token but a ticket for our own socket (agent.js), naming the key it is for. */
@@ -345,6 +346,7 @@ export default {
     if (path === "/agent/token") {
       const missing = agentConfigMissing(env);
       if (missing) return refuse("agent_not_configured", 503, `agent proxy not configured: ${missing} is not set`);
+      noteActivity(env, ctx, who, "elevenlabs");
       return json({ url: await ticketUrl(req, env, who.id, AGENT_SOCKET_PATH) });
     }
 
@@ -352,6 +354,7 @@ export default {
     if (path === "/deepgram-token") {
       const missing = deepgramConfigMissing(env);
       if (missing) return refuse("deepgram_not_configured", 503, `deepgram proxy not configured: ${missing} is not set`);
+      noteActivity(env, ctx, who, "deepgram");
       return json({ url: await ticketUrl(req, env, who.id, DEEPGRAM_SOCKET_PATH) });
     }
 

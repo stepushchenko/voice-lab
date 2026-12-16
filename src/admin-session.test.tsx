@@ -65,6 +65,26 @@ describe("signing out of the admin page", () => {
 });
 
 describe("the key list", () => {
+  it("is fetched again every minute, so a conversation that ended stops showing as running", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      let talking = true;
+      worker(() => Response.json({
+        keys: [talking
+          ? { ...LISTED, lastActivityAt: Date.now(), lastActivityKind: "elevenlabs", conversationEngine: "elevenlabs" }
+          : { ...LISTED, lastActivityAt: Date.now() - 2 * 60_000, lastActivityKind: "elevenlabs", conversationEngine: null }],
+      }));
+      render(<Admin />);
+      expect(await screen.findByText("in a conversation now · ElevenLabs")).toBeTruthy();
+
+      talking = false;
+      vi.advanceTimersByTime(60_000);
+      expect(await screen.findByText("active 2 min ago · ElevenLabs")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows the masked key the Worker sends", async () => {
     worker();
     render(<Admin />);

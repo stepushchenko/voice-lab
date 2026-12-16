@@ -774,6 +774,22 @@ describe("voice spending in the admin list", () => {
     expect(error.mock.calls.map(([l]) => l).join("\n")).toContain('[voice-meter] {"reason":"voice_meter_unreadable"');
   });
 
+  it("says a key was never used", async () => {
+    expect(await listed(keyEnv())).toMatchObject({ lastActivityAt: null, lastActivityKind: null, conversationEngine: null });
+  });
+
+  it("gives the last activity of a key, and the engine of a conversation running now", async () => {
+    const e = keyEnv();
+    const meter = e.LLM_BUDGET.get(await sha256("vibe_voice"));
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    await meter.fetch("https://budget/", { method: "POST", body: JSON.stringify({ op: "activity", activity: "llm" }) });
+    expect(await listed(e)).toMatchObject({ lastActivityAt: now, lastActivityKind: "llm", conversationEngine: null });
+
+    await recorded(e, "vibe_voice", { id: "live", engine: "elevenlabs", startedAt: now - 60_000, lastSeenAt: now });
+    expect((await listed(e)).conversationEngine).toBe("elevenlabs");
+  });
+
   it("reports zero for a key that has not talked", async () => {
     expect(await listed(keyEnv())).toMatchObject({ voiceMinutes: 0, voiceUsd: 0 });
   });

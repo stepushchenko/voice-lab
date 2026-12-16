@@ -8,6 +8,7 @@ import { clientIp, withinLimit } from "./signin.js";
 import { liveKey } from "./keys.js";
 import { meter } from "./meter.js";
 import { STALE_MS, mayStillReport, openVoiceSession, recordVoiceSession } from "./voice.js";
+import { noteActivity, recordActivity } from "./activity.js";
 
 export const LLM_PATHS = ["/llm/v1/chat/completions", "/llm/v1/models"];
 
@@ -88,8 +89,17 @@ export class LlmBudget {
     const { op, micros = 0, limitMicros = 0, expiresAt, session } = body;
     const kv = this.storage.kv;
     const spent = kv.get("spentMicros") ?? 0;
+    // Any op may carry it; the recheck of a running conversation sends it with the session.
+    if (body.activity) recordActivity(kv, body.activity);
     if (op === "read") {
-      return Response.json({ spentMicros: spent, voice: kv.get("voice") ?? [], voiceClosed: kv.get("voiceClosed") });
+      return Response.json({
+        spentMicros: spent, voice: kv.get("voice") ?? [], voiceClosed: kv.get("voiceClosed"), activity: kv.get("activity"),
+      });
+    }
+
+    if (op === "activity") {
+      if (expiresAt) await this.armAlarm(expiresAt);
+      return Response.json({ ok: true });
     }
 
     if (op === "open") {
@@ -244,6 +254,7 @@ export async function handleLlm(req, env, ctx, { path, json, refuse }) {
 
   if (path === "/llm/v1/models") {
     if (req.method !== "GET") return json(failure("method not allowed", "invalid_request_error"), 405);
+    noteActivity(env, ctx, live, "llm");
     return json({ object: "list", data: allowedModels(env).map((id) => ({ id, object: "model" })) });
   }
   if (req.method !== "POST") return json(failure("method not allowed", "invalid_request_error"), 405);
@@ -271,6 +282,7 @@ export async function handleLlm(req, env, ctx, { path, json, refuse }) {
     micros: hold,
     limitMicros: toMicros(budget),
     expiresAt: record.expiresAt,
+    activity: "llm",
   });
   if (!reserved.ok) {
     const spent = toUsd(reserved.spentMicros);

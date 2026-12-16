@@ -1128,3 +1128,61 @@ describe("a running conversation, rechecked", () => {
     expect(upstream.sent).toEqual(['{"type":"KeepAlive"}']);
   });
 });
+
+describe("the last activity of a key", () => {
+  const dgUpgrade = (url) =>
+    new Request(url.replace(/^ws/, "http"), { headers: { origin: ORIGIN, upgrade: "websocket" } });
+  const activityOf = async (e, token) => e.LLM_BUDGET.objects.get(await sha256(token))?.data.get("activity");
+  const askLlm = (e, token) => worker.fetch(new Request("https://worker.test/llm/v1/models", {
+    headers: { authorization: `Bearer ${token}`, "cf-connecting-ip": "203.0.113.7" },
+  }), e);
+
+  it("is noted on a call to the LLM proxy", async () => {
+    const e = env();
+    await askLlm(e, "vibe_el");
+    await vi.waitFor(async () => expect((await activityOf(e, "vibe_el"))?.kind).toBe("llm"));
+  });
+
+  it.each([
+    ["/agent/token", "vibe_el", "elevenlabs"],
+    ["/deepgram-token", "vibe_dg", "deepgram"],
+  ])("is noted when %s hands out a ticket", async (path, token, kind) => {
+    const e = env();
+    await socketUrl(e, { path, token });
+    await vi.waitFor(async () => expect((await activityOf(e, token))?.kind).toBe(kind));
+  });
+
+  it("is noted at every recheck of a running conversation", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const e = env();
+    const url = await socketUrl(e);
+    stubSockets();
+    await worker.fetch(upgrade(url), e);
+    const start = Date.now();
+    e.LLM_BUDGET.objects.get(await sha256("vibe_el")).data.set("activity", { at: start, kind: "llm" });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await activityOf(e, "vibe_el")).toEqual({ at: start + 60_000, kind: "elevenlabs" });
+  });
+
+  it("is written at most once every 30 seconds", async () => {
+    const e = env();
+    const start = Date.now();
+    const at = (ms) => vi.spyOn(Date, "now").mockReturnValue(start + ms);
+    at(0);
+    await askLlm(e, "vibe_el");
+    await vi.waitFor(async () => expect(await activityOf(e, "vibe_el")).toEqual({ at: start, kind: "llm" }));
+
+    at(10_000);
+    await askLlm(e, "vibe_el");
+    at(29_999);
+    await socketUrl(e);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(await activityOf(e, "vibe_el"), "within 30 s nothing is written").toEqual({ at: start, kind: "llm" });
+
+    at(30_000);
+    await socketUrl(e);
+    await vi.waitFor(async () =>
+      expect(await activityOf(e, "vibe_el")).toEqual({ at: start + 30_000, kind: "elevenlabs" }));
+  });
+});
