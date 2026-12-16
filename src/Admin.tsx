@@ -4,7 +4,7 @@ import {
   createAdminClient,
   formatRemaining,
   formatUsage,
-  nearBudget,
+  nearAnyBudget,
   requestCode,
   verifyCode,
   type InterviewKey,
@@ -297,7 +297,7 @@ export function Admin() {
                   <span className="admin-who">{k.label || "unnamed"}</span>
                   <code className="admin-token">{k.hint}</code>
                   <span className="admin-left">{formatRemaining(k.expiresAt, now)}</span>
-                  <span className="admin-spend" data-near={nearBudget(k.spentUsd, k.budgetUsd)}>
+                  <span className="admin-spend" data-near={nearAnyBudget(k)}>
                     {formatUsage(k)}
                   </span>
                   <span className="admin-engine" data-engine={k.engine}>

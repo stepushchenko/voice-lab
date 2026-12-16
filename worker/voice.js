@@ -2,6 +2,7 @@
  * Voice spend per interview key. The relays in agent.js record each conversation in the
  * key's LlmBudget object (llm.js): its id, engine, start and length. Dollars are worked out
  * when the admin list is read, because ElevenLabs prices a conversation only after it ends.
+ * The same estimate caps a key's voice at VOICE_BUDGET_USD.
  */
 
 import { meter } from "./llm.js";
@@ -17,6 +18,14 @@ export const ELEVENLABS_USD_PER_MINUTE = 0.08;
  * socket time: https://deepgram.com/pricing. Growth is $0.068; this is the upper bound.
  */
 export const DEEPGRAM_USD_PER_MINUTE = 0.075;
+
+/** Voice ceiling per key, both engines together: a two-hour interview on ElevenLabs is ~$10. */
+export const VOICE_BUDGET_USD = 15;
+/** The close reason the page shows the candidate; a close reason is capped at 123 bytes. */
+export const VOICE_BUDGET_REASON =
+  `This key has used its voice budget of $${VOICE_BUDGET_USD}. Ask the interviewer for a new key.`;
+/** The key's other conversations spend the same budget, so a running one re-reads it this often. */
+const RECHECK_MS = 60_000;
 
 const PER_MINUTE = { elevenlabs: ELEVENLABS_USD_PER_MINUTE, deepgram: DEEPGRAM_USD_PER_MINUTE };
 const CONVERSATION_ID = /^[\w-]{1,128}$/;
@@ -94,4 +103,41 @@ export async function voiceUsage(env, keyId, now = Date.now()) {
     usd += typeof s.costUsd === "number" ? s.costUsd : (length / 60_000) * (PER_MINUTE[s.engine] ?? 0);
   }
   return { voiceMinutes: Math.round(ms / 6_000) / 10, voiceUsd: Math.round(usd * 10_000) / 10_000 };
+}
+
+/**
+ * Dollars of voice the key has left. A meter that cannot be read leaves the conversation
+ * running: an interview cut by a storage hiccup costs more than a minute of overspend.
+ */
+export async function voiceLeftUsd(env, keyId) {
+  if (!env.LLM_BUDGET) return Infinity;
+  try {
+    return VOICE_BUDGET_USD - (await voiceUsage(env, keyId)).voiceUsd;
+  } catch {
+    return Infinity;
+  }
+}
+
+/**
+ * Calls `onExhausted` once the key's voice reaches the budget, starting from `leftUsd`.
+ * Returns the function that stops watching.
+ */
+export function watchVoiceBudget(env, keyId, engine, leftUsd, onExhausted) {
+  let timer = null;
+  let stopped = false;
+  const schedule = (left) => {
+    if (stopped) return;
+    if (left <= 0) {
+      stopped = true;
+      onExhausted();
+      return;
+    }
+    const untilEmpty = (left / PER_MINUTE[engine]) * 60_000;
+    timer = setTimeout(async () => schedule(await voiceLeftUsd(env, keyId)), Math.max(1_000, Math.min(RECHECK_MS, untilEmpty)));
+  };
+  schedule(leftUsd);
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
 }

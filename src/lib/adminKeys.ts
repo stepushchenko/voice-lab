@@ -24,6 +24,8 @@ export interface InterviewKey {
   /** Conversations through the Worker's voice relays: minutes, and dollars as billed or estimated. */
   voiceMinutes?: number;
   voiceUsd?: number;
+  /** Where the Worker ends the key's conversations. */
+  voiceBudgetUsd?: number;
 }
 
 /** What issuing returns: the only answer that carries the full key, to hand to the candidate. */
@@ -137,23 +139,31 @@ export function formatRemaining(expiresAt: number, now: number): string {
   return h > 0 ? `${h}h ${m}m left` : `${m}m left`;
 }
 
+const dollars = (usd: number) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+
 /** "LLM $0.42 / $5": an older Worker sends no budget, and then there is nothing to show. */
 export function formatSpend(spentUsd: number | undefined, budgetUsd: number | undefined): string {
   if (budgetUsd === undefined) return "";
-  const dollars = (usd: number) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
   return `LLM ${dollars(spentUsd ?? 0)} / ${dollars(budgetUsd)}`;
 }
 
-/** "Voice 12 min ≈ $0.90": approximate, since a call still going is priced at list rate. */
-export function formatVoice(minutes: number | undefined, usd: number | undefined): string {
+/** "Voice 12 min ≈ $0.90 / $15": approximate, since a call still going is priced at list rate. */
+export function formatVoice(minutes: number | undefined, usd: number | undefined, budgetUsd?: number): string {
   if (minutes === undefined || usd === undefined) return "";
-  return `Voice ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} min ≈ $${usd.toFixed(2)}`;
+  const limit = budgetUsd === undefined ? "" : ` / ${dollars(budgetUsd)}`;
+  return `Voice ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} min ≈ $${usd.toFixed(2)}${limit}`;
 }
 
 /** Everything the key has spent, on one line. */
 export const formatUsage = (k: InterviewKey) =>
-  [formatVoice(k.voiceMinutes, k.voiceUsd), formatSpend(k.spentUsd, k.budgetUsd)].filter(Boolean).join(" · ");
+  [formatVoice(k.voiceMinutes, k.voiceUsd, k.voiceBudgetUsd), formatSpend(k.spentUsd, k.budgetUsd)]
+    .filter(Boolean)
+    .join(" · ");
 
 /** Spent enough that the next few calls may be refused: worth a glance mid-interview. */
 export const nearBudget = (spentUsd = 0, budgetUsd?: number) =>
   budgetUsd !== undefined && spentUsd >= budgetUsd * 0.8;
+
+/** Near either limit, LLM or voice. */
+export const nearAnyBudget = (k: InterviewKey) =>
+  nearBudget(k.spentUsd, k.budgetUsd) || nearBudget(k.voiceUsd, k.voiceBudgetUsd);

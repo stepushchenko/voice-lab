@@ -738,6 +738,10 @@ describe("voice spending in the admin list", () => {
   it("reports zero for a key that has not talked", async () => {
     expect(await listed(keyEnv())).toMatchObject({ voiceMinutes: 0, voiceUsd: 0 });
   });
+
+  it("lists the voice budget next to the spend, so the page can show how close a key is", async () => {
+    expect((await listed(keyEnv())).voiceBudgetUsd).toBe(15);
+  });
 });
 
 describe("signing in by code", () => {

@@ -6,6 +6,7 @@ import {
   formatSpend,
   formatUsage,
   formatVoice,
+  nearAnyBudget,
   nearBudget,
   requestCode,
   verifyCode,
@@ -140,6 +141,16 @@ describe("voice spending", () => {
   it("puts voice minutes and dollars before the LLM budget", () => {
     expect(formatUsage({ ...key, voiceMinutes: 12.4, voiceUsd: 0.9921, spentUsd: 0.42, budgetUsd: 5 }))
       .toBe("Voice 12.4 min ≈ $0.99 · LLM $0.42 / $5");
+  });
+
+  it("shows voice against its budget when the Worker sends one", () => {
+    expect(formatUsage({ ...key, voiceMinutes: 12, voiceUsd: 0.9, voiceBudgetUsd: 15, spentUsd: 0.42, budgetUsd: 5 }))
+      .toBe("Voice 12 min ≈ $0.90 / $15 · LLM $0.42 / $5");
+  });
+
+  it("flags a key near its voice budget even when its LLM spend is low", () => {
+    expect(nearAnyBudget({ ...key, voiceUsd: 12, voiceBudgetUsd: 15, spentUsd: 0, budgetUsd: 5 })).toBe(true);
+    expect(nearAnyBudget({ ...key, voiceUsd: 11.9, voiceBudgetUsd: 15, spentUsd: 0, budgetUsd: 5 })).toBe(false);
   });
 
   it("shows whole minutes without a decimal", () => {

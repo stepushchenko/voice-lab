@@ -61,7 +61,7 @@ Live since 13.08.2026: the namespace is bound in `wrangler.toml`.
 | | |
 |---|---|
 | `POST /admin/keys` | issue one; body `{hours, label, engine, budgetUsd}`, capped at 24h, $5 of LLM and 30 keys an hour per admin; the only answer with the full key |
-| `GET /admin/keys` | list the live ones: `id`, a masked `hint`, `spentUsd` / `budgetUsd` on the LLM proxy, `voiceMinutes` / `voiceUsd` ([voice spend](#voice-spend)); never the key |
+| `GET /admin/keys` | list the live ones: `id`, a masked `hint`, `spentUsd` / `budgetUsd` on the LLM proxy, `voiceMinutes` / `voiceUsd` / `voiceBudgetUsd` ([voice spend](#voice-spend)); never the key |
 | `DELETE /admin/keys/:id` | revoke immediately; `id` is the SHA-256 of the key |
 | `PATCH /admin/keys/:id` | switch the key's engine, body `{engine}`; the expiry stays |
 
@@ -189,10 +189,13 @@ bills by socket time anyway. `GET /admin/keys` turns that into `voiceMinutes` an
   ([pricing](https://deepgram.com/pricing): "Calculated on WebSocket connection time").
   Growth is $0.068, so this is the upper bound.
 
-A conversation still open counts up to now. The numbers are for watching, not a limit: voice
-has no per-key ceiling, only the fixed models above and the token rate limits.
+A conversation still open counts up to now. The same figure caps a key at $15 of voice, both
+engines together (`VOICE_BUDGET_USD`, `voice.js`): at the cap `/agent/token` and
+`/deepgram-token` answer `402`, and a running relay re-reads the meter at least once a minute
+and closes the page's socket with `1008` and a reason the page shows. A meter that cannot be
+read lets the conversation go on.
 
-The admin page shows `Voice 12 min ≈ $0.90 · LLM $0.42 / $5` next to each key.
+The admin page shows `Voice 12 min ≈ $0.90 / $15 · LLM $0.42 / $5` next to each key.
 
 ## LLM proxy for candidates
 

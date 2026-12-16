@@ -7,7 +7,7 @@
  */
 
 import { liveKeyById } from "./keys.js";
-import { voiceSession } from "./voice.js";
+import { VOICE_BUDGET_REASON, voiceLeftUsd, voiceSession, watchVoiceBudget } from "./voice.js";
 
 export const AGENT_SOCKET_PATH = "/agent/ws";
 export const DEEPGRAM_SOCKET_PATH = "/deepgram/ws";
@@ -164,6 +164,16 @@ async function relay(req, env, ctx, { json, refuse, log }, spec) {
   const key = await liveKeyById(keyId, env);
   if (!key) return refuse("key_invalid", 401, "key is no longer valid");
 
+  // A ticket lives a minute, so the budget is checked again here, not only when it is issued.
+  const leftUsd = await voiceLeftUsd(env, keyId);
+  if (leftUsd <= 0) {
+    log("voice_budget_exhausted");
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    closeWith(server, 1008, VOICE_BUDGET_REASON);
+    return upgradeResponse(client, req, spec.subprotocol);
+  }
+
   let upstream = null;
   let failure = "";
   try {
@@ -186,14 +196,24 @@ async function relay(req, env, ctx, { json, refuse, log }, spec) {
   upstream.accept();
   const usage = voiceSession(env, ctx, key, spec.engine);
   spec.opened?.(usage);
-  for (const socket of [server, upstream]) {
-    for (const type of ["close", "error"]) socket.addEventListener(type, () => usage.end());
-  }
   const hangUp = (reason) => {
+    unwatch();
     usage.end();
     closeWith(server, 1008, reason);
     closeWith(upstream, 1000, "");
   };
+  const unwatch = watchVoiceBudget(env, keyId, spec.engine, leftUsd, () => {
+    log("voice_budget_exhausted");
+    hangUp(VOICE_BUDGET_REASON);
+  });
+  for (const socket of [server, upstream]) {
+    for (const type of ["close", "error"]) {
+      socket.addEventListener(type, () => {
+        unwatch();
+        usage.end();
+      });
+    }
+  }
   pipe(upstream, server, {
     rewrite: spec.fromUpstream && ((data) => spec.fromUpstream(data, usage)),
     onClose: (event) => {

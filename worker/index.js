@@ -9,7 +9,7 @@ import {
   handleAgentSocket, handleDeepgramSocket, issueTicket, socketUrl,
 } from "./agent.js";
 import { keyHint, keyName, keyNameById, liveKey, storedKeys } from "./keys.js";
-import { voiceUsage } from "./voice.js";
+import { VOICE_BUDGET_REASON, VOICE_BUDGET_USD, voiceLeftUsd, voiceUsage } from "./voice.js";
 
 export { AddressGuard } from "./guard.js";
 export { LlmBudget } from "./llm.js";
@@ -211,6 +211,7 @@ async function listInterviewKeys(env, json) {
         // One meter failing must not take the whole list down with it.
         spentUsd: await spentUsd(env, id).catch(() => undefined),
         ...(await voiceUsage(env, id).catch(() => ({}))),
+        voiceBudgetUsd: VOICE_BUDGET_USD,
       };
     }),
   );
@@ -327,6 +328,10 @@ export default {
 
     // Asked before every conversation, so a switch in the admin page applies to the next one.
     if (path === "/engine") return json({ engine: who.engine });
+
+    if ((await voiceLeftUsd(env, who.id)) <= 0) {
+      return refuse("voice_budget_exhausted", 402, VOICE_BUDGET_REASON);
+    }
 
     // The agent id never reaches the page, and the agent only answers the Origin the Worker sets.
     if (path === "/agent/token") {
