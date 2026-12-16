@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AdminUnauthorized,
   createAdminClient,
@@ -72,19 +72,38 @@ export function Admin() {
     };
   }, [refresh]);
 
+  /** Bumped by every change to the list; a background answer from before it is dropped. */
+  const listVersion = useRef(0);
+  const polling = useRef(false);
+
   // The list is fetched again too, or a key's activity would show what it was at sign-in.
   useEffect(() => {
     if (!authed || !session) return;
+    const poll = async () => {
+      if (polling.current) return;
+      polling.current = true;
+      const version = ++listVersion.current;
+      try {
+        const list = await createAdminClient(workerUrl, session).list();
+        if (version === listVersion.current) setKeys(list);
+      } catch (e) {
+        if (e instanceof AdminUnauthorized && version === listVersion.current) setAuthed(false);
+      } finally {
+        polling.current = false;
+      }
+    };
     const id = setInterval(() => {
       setNow(Date.now());
-      refresh(session).catch((e) => {
-        if (e instanceof AdminUnauthorized) setAuthed(false);
-      });
+      void poll();
     }, 60_000);
-    return () => clearInterval(id);
-  }, [authed, session, refresh]);
+    return () => {
+      clearInterval(id);
+      listVersion.current++;
+    };
+  }, [authed, session, workerUrl]);
 
   const run = async (fn: () => Promise<void>) => {
+    listVersion.current++;
     setBusy(true);
     try {
       await fn();
@@ -92,6 +111,8 @@ export function Admin() {
       setError(e instanceof AdminUnauthorized ? "That code did not work." : String(e));
       if (e instanceof AdminUnauthorized) setAuthed(false);
     } finally {
+      // Again at the end: a poll started while this ran may have read the list before it changed.
+      listVersion.current++;
       setBusy(false);
     }
   };
@@ -127,6 +148,7 @@ export function Admin() {
   };
 
   const signOut = async () => {
+    listVersion.current++;
     // Local state goes regardless: a Worker that cannot be reached must not keep us signed in here.
     await createAdminClient(workerUrl, session).signOut().catch(() => undefined);
     clearAdminToken();
