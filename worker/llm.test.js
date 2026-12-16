@@ -31,6 +31,7 @@ function fakeBudgets() {
         put: (k, v) => void data.set(k, v),
       },
       alarm: null,
+      getAlarm: async () => storage.alarm,
       setAlarm: async (t) => void (storage.alarm = t),
       deleteAll: async () => data.clear(),
     };

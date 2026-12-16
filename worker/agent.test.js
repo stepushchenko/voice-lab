@@ -32,20 +32,28 @@ function fakeBudgets() {
       if (!objects.has(name)) {
         const data = new Map();
         let alarm = null;
+        let alarmAt = null;
         const object = new LlmBudget({
           storage: {
             kv: { get: (k) => data.get(k), put: (k, v) => void data.set(k, v) },
+            getAlarm: async () => alarmAt,
             setAlarm: async (at) => {
               clearTimeout(alarm);
-              alarm = setTimeout(() => object.alarm(), Math.max(0, at - Date.now()));
+              alarmAt = at;
+              alarm = setTimeout(() => {
+                alarmAt = null;
+                object.alarm();
+              }, Math.max(0, at - Date.now()));
               alarm.unref?.();
             },
             deleteAll: async () => {
               clearTimeout(alarm);
+              alarmAt = null;
               data.clear();
             },
           },
         });
+        object.alarmAt = () => alarmAt;
         object.data = data;
         objects.set(name, object);
       }
@@ -935,8 +943,8 @@ describe("a running conversation, rechecked", () => {
     expect(await voiceOf(e, "vibe_dg")).toHaveLength(1);
 
     server.hangUp(1000, "");
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(e.LLM_BUDGET.objects.get(await sha256("vibe_dg")).data.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(e.LLM_BUDGET.objects.get(await sha256("vibe_dg")).data.size, "at the alarm's next round").toBe(0);
   });
 
   it("a report without the engine and start creates no session, so it cannot reset the spend", async () => {
@@ -1001,6 +1009,80 @@ describe("a running conversation, rechecked", () => {
 
     await vi.advanceTimersByTimeAsync(60_000);
     expect(server.closed).toEqual({ code: 1008, reason: KEY_GONE_REASON });
+  });
+
+  it("a socket that closes while the key is being checked leaves no ghost behind", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const e = env();
+    const url = await socketUrl(e, { path: "/deepgram-token", token: "vibe_dg" });
+    const { pairs } = stubSocketPairs();
+    await worker.fetch(dgUpgrade(url), e);
+
+    const sent = [];
+    const budgets = e.LLM_BUDGET.get;
+    e.LLM_BUDGET.get = (name) => {
+      const object = budgets(name);
+      return { fetch: (u, init) => (sent.push(JSON.parse(init.body)), object.fetch(u, init)) };
+    };
+    let answer;
+    const kvGet = e.KEYS.get;
+    // KV holds back the recheck's first read until the socket has closed.
+    e.KEYS.get = async (k) => {
+      e.KEYS.get = kvGet;
+      await new Promise((resolve) => (answer = resolve));
+      return kvGet(k);
+    };
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    pairs[0][1].hangUp(1000, "");
+    answer();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(sent.filter((b) => b.op === "voice").map((b) => b.session.ms), "only the end is written").toEqual([60_000]);
+    expect(await voiceOf(e, "vibe_dg"), "no session comes back").toEqual([]);
+    expect((await closedOf(e, "vibe_dg")).deepgramUsd, "the minute is counted once").toBeCloseTo(DEEPGRAM_USD_PER_MINUTE, 6);
+    const urls = [await socketUrl(e, { path: "/deepgram-token", token: "vibe_dg" }),
+      await socketUrl(e, { path: "/deepgram-token", token: "vibe_dg" })];
+    for (const u of urls) await worker.fetch(dgUpgrade(u), e);
+    expect(pairs.slice(1).map((p) => p[1].closed), "both places are free").toEqual([null, null]);
+  });
+
+  it("a late report of a conversation already summed does not bring it back", async () => {
+    const e = env();
+    const startedAt = Date.now() - 60_000;
+    await recorded(e, "vibe_dg", { id: "done-1", engine: "deepgram", startedAt, ms: 60_000 });
+    await recorded(e, "vibe_dg", { id: "done-1", engine: "deepgram", startedAt, lastSeenAt: Date.now() });
+    expect(await voiceOf(e, "vibe_dg")).toEqual([]);
+    expect((await closedOf(e, "vibe_dg")).deepgramUsd).toBeCloseTo(DEEPGRAM_USD_PER_MINUTE, 6);
+  });
+
+  it("past the expiry, rechecks do not pull the key's alarm in every minute", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const e = env();
+    e.KEYS.store.set(keyName("vibe_dg"), JSON.stringify({ engine: "deepgram", expiresAt: Date.now() + 60_000 }));
+    const url = await socketUrl(e, { path: "/deepgram-token", token: "vibe_dg" });
+    stubSockets();
+    await worker.fetch(dgUpgrade(url), e);
+    const fired = vi.spyOn(e.LLM_BUDGET.objects.get(await sha256("vibe_dg")), "alarm");
+
+    await vi.advanceTimersByTimeAsync(12 * 60_000);
+    expect(fired.mock.calls.length, "once at the expiry, then every three minutes").toBeLessThanOrEqual(5);
+  });
+
+  it("an expired key keeps its spend while a Deepgram conversation could still report", async () => {
+    const e = env();
+    const now = Date.now();
+    await spentOnVoice(e, "vibe_dg", 2);
+    // Unseen for five minutes, as when its relay lost the meter for a while.
+    await recorded(e, "vibe_dg", { id: "quiet", engine: "deepgram", startedAt: now - 10 * 60_000, lastSeenAt: now - 5 * 60_000 });
+    const object = e.LLM_BUDGET.objects.get(await sha256("vibe_dg"));
+
+    await object.alarm();
+    expect((await closedOf(e, "vibe_dg")).deepgramUsd).toBeCloseTo(2, 6);
+
+    vi.spyOn(Date, "now").mockReturnValue(now + 60 * 60_000);
+    await object.alarm();
+    expect(object.data.size, "past its length limit it cannot come back").toBe(0);
   });
 
   it("a key past its expiry opens no new conversation", async () => {

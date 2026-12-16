@@ -7,7 +7,7 @@
 import { clientIp, withinLimit } from "./signin.js";
 import { liveKey } from "./keys.js";
 import { meter } from "./meter.js";
-import { STALE_MS, openSessions, openVoiceSession, recordVoiceSession } from "./voice.js";
+import { STALE_MS, mayStillReport, openVoiceSession, recordVoiceSession } from "./voice.js";
 
 export const LLM_PATHS = ["/llm/v1/chat/completions", "/llm/v1/models"];
 
@@ -94,14 +94,14 @@ export class LlmBudget {
 
     if (op === "open") {
       const opened = openVoiceSession(kv, body);
-      if (expiresAt) await this.storage.setAlarm(expiresAt);
+      if (expiresAt) await this.armAlarm(expiresAt);
       return Response.json(opened);
     }
 
     if (op === "voice") {
       if (typeof session?.id !== "string") return Response.json({ error: "session id required" }, { status: 400 });
       const ok = recordVoiceSession(kv, session);
-      if (expiresAt) await this.storage.setAlarm(expiresAt);
+      if (expiresAt) await this.armAlarm(expiresAt);
       return Response.json({ ok });
     }
 
@@ -109,7 +109,7 @@ export class LlmBudget {
       const hold = Math.max(0, Math.round(micros));
       if (spent + hold > limitMicros) return Response.json({ ok: false, spentMicros: spent });
       kv.put("spentMicros", spent + hold);
-      if (expiresAt) await this.storage.setAlarm(expiresAt);
+      if (expiresAt) await this.armAlarm(expiresAt);
       return Response.json({ ok: true, spentMicros: spent + hold });
     }
 
@@ -123,10 +123,16 @@ export class LlmBudget {
     return Response.json({ error: "unknown op" }, { status: 400 });
   }
 
-  /** A conversation still running past the key's expiry keeps its record, or its spend would start again from zero. */
+  /** Never pulls the alarm in: past the expiry it is already set to recheck a running conversation. */
+  async armAlarm(expiresAt) {
+    const current = await this.storage.getAlarm();
+    if (current === null || current < expiresAt) await this.storage.setAlarm(expiresAt);
+  }
+
+  /** A conversation that may still report keeps the record, or its spend would start again from zero. */
   async alarm() {
     const now = Date.now();
-    if (openSessions(this.storage.kv.get("voice") ?? [], now).length) {
+    if (mayStillReport(this.storage.kv.get("voice") ?? [], now)) {
       await this.storage.setAlarm(now + STALE_MS);
       return;
     }

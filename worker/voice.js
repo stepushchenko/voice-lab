@@ -93,14 +93,21 @@ export function openVoiceSession(kv, { session, nonce, nonceExpires }, now = Dat
   return { ok: true, leftUsd };
 }
 
+/** Ids of sessions already summed, so a late report cannot count one twice. */
+const MAX_CLOSED_IDS = 500;
+
 /**
  * Merges a report into the session with the same id, also inside LlmBudget. A session unknown
- * here is created only with its engine and start, or it would count as nothing spent.
+ * here is created only with its engine and start, or it would count as nothing spent, and never
+ * when it was already summed.
  */
 export function recordVoiceSession(kv, session) {
   const sessions = kv.get("voice") ?? [];
+  const closedIds = kv.get("voiceClosedIds") ?? [];
   const at = sessions.findIndex((s) => s.id === session.id);
-  if (at < 0 && !(session.engine && typeof session.startedAt === "number")) return false;
+  if (at < 0 && (closedIds.includes(session.id) || !(session.engine && typeof session.startedAt === "number"))) {
+    return false;
+  }
   if (at < 0) sessions.push(session);
   else sessions[at] = { ...sessions[at], ...session };
 
@@ -112,10 +119,20 @@ export function recordVoiceSession(kv, session) {
       usd: roundUsd(closed.usd + done.reduce((sum, s) => sum + usdOf(s), 0)),
       deepgramUsd: roundUsd(closed.deepgramUsd + cappedUsd(done)),
     });
+    kv.put("voiceClosedIds", [...closedIds, ...done.map((s) => s.id)].slice(-MAX_CLOSED_IDS));
   }
   kv.put("voice", sessions.filter((s) => !settled(s)));
   return true;
 }
+
+/**
+ * For the key's expiry alarm: a session that may still report. Open ones, and Deepgram ones
+ * within their length limit even if unseen for a while, since their relay could come back.
+ */
+export const mayStillReport = (sessions, now = Date.now()) =>
+  openSessions(sessions, now).length > 0 ||
+  sessions.some((s) => s.ms === undefined && s.engine === CAPPED_ENGINE &&
+    now - s.startedAt < MAX_DEEPGRAM_CONVERSATION_MINUTES * 60_000 + STALE_MS);
 
 /**
  * Bookkeeping for one relayed socket. `open` before the provider is called; the rest go
@@ -165,7 +182,7 @@ export function voiceSession(env, ctx, key, engine) {
       conversationId = providerId;
       write({ conversationId });
     },
-    seen: () => send({ lastSeenAt: Date.now() }),
+    seen: () => (ended ? Promise.resolve() : send({ lastSeenAt: Date.now() })),
     end() {
       if (ended) return;
       ended = true;
@@ -283,7 +300,10 @@ export function watchVoiceBudget(env, key, engine, usage, leftUsd, onEnd) {
   };
   const recheck = async () => {
     // Before the meter, so a meter that is down does not keep a revoked key talking.
-    if (await revoked()) return finish("key_invalid", KEY_GONE_REASON);
+    const gone = await revoked();
+    // The socket may have closed while KV answered; a report now would bring the session back.
+    if (stopped) return;
+    if (gone) return finish("key_invalid", KEY_GONE_REASON);
     try {
       await usage.seen();
       if (capped) known = { leftUsd: await voiceLeftUsd(env, key.id), at: Date.now() };

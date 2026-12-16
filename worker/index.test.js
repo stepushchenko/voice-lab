@@ -75,7 +75,11 @@ function fakeBudgets() {
       if (!objects.has(name)) {
         const data = new Map();
         objects.set(name, new LlmBudget({
-          storage: { kv: { get: (k) => data.get(k), put: (k, v) => void data.set(k, v) }, setAlarm: async () => {} },
+          storage: {
+            kv: { get: (k) => data.get(k), put: (k, v) => void data.set(k, v) },
+            getAlarm: async () => null,
+            setAlarm: async () => {},
+          },
         }));
       }
       const object = objects.get(name);
