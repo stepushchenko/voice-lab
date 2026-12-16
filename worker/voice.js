@@ -25,12 +25,16 @@ export const VOICE_BUDGET_USD = 5;
 export const CAPPED_ENGINE = "deepgram";
 /** Per key, both engines: the provider accounts allow only so many conversations at once. */
 export const MAX_OPEN_SESSIONS = 2;
+/** One Deepgram conversation; a socket kept alive on KeepAlive would otherwise run for as long as it is held. */
+export const MAX_DEEPGRAM_CONVERSATION_MINUTES = 60;
 
 // Close reasons reach the page; one is capped at 123 bytes.
 export const VOICE_BUDGET_REASON =
   `This key has used its Deepgram voice budget of $${VOICE_BUDGET_USD}. Ask the interviewer for a new key.`;
 export const VOICE_BUSY_REASON =
   `This key already has ${MAX_OPEN_SESSIONS} conversations open. End one, then start again.`;
+export const VOICE_TOO_LONG_REASON =
+  `This conversation reached its ${MAX_DEEPGRAM_CONVERSATION_MINUTES}-minute limit. Start a new one to go on.`;
 export const KEY_GONE_REASON = "This key is no longer valid. Ask the interviewer for a new key.";
 export const VOICE_METER_WRITE_REASON = "Voice usage could not be recorded. Try again in a minute.";
 export const VOICE_METER_UNAVAILABLE =
@@ -41,7 +45,9 @@ export const VOICE_METER_UNAVAILABLE =
 const RECHECK_MS = 60_000;
 const ALERT_AFTER_FAILURES = 3;
 /** A session its relay stopped reporting (a redeploy mid-call) no longer holds one of the slots. */
-const STALE_MS = 3 * RECHECK_MS;
+export const STALE_MS = 3 * RECHECK_MS;
+/** How long a failed ElevenLabs bill lookup is not repeated. */
+export const BILL_RETRY_MS = 10 * 60_000;
 
 const PER_MINUTE = { elevenlabs: ELEVENLABS_USD_PER_MINUTE, deepgram: DEEPGRAM_USD_PER_MINUTE };
 const CONVERSATION_ID = /^[\w-]{1,128}$/;
@@ -61,6 +67,14 @@ const roundUsd = (usd) => Math.round(usd * 10_000) / 10_000;
 const cappedUsd = (sessions) =>
   roundUsd(sessions.filter((s) => s.engine === CAPPED_ENGINE).reduce((sum, s) => sum + usdOf(s), 0));
 
+/** Finished sessions, summed, so the list holds only what is running or waiting for a bill. */
+const NOTHING_CLOSED = { ms: 0, usd: 0, deepgramUsd: 0 };
+const settled = (s) => s.ms !== undefined && (s.engine !== "elevenlabs" || typeof s.costUsd === "number" || !s.conversationId);
+
+/** Sessions still holding one of the key's slots. */
+export const openSessions = (sessions, now = Date.now()) =>
+  sessions.filter((s) => s.ms === undefined && now - (s.lastSeenAt ?? s.startedAt) < STALE_MS);
+
 /**
  * Runs inside the key's LlmBudget object, where storage calls are synchronous, so the ticket,
  * the budget and the open sessions are checked and the session recorded as one step.
@@ -71,12 +85,36 @@ export function openVoiceSession(kv, { session, nonce, nonceExpires }, now = Dat
   kv.put("nonces", { ...nonces, [nonce]: nonceExpires });
 
   const sessions = kv.get("voice") ?? [];
-  const leftUsd = VOICE_BUDGET_USD - cappedUsd(sessions);
+  const closed = kv.get("voiceClosed") ?? NOTHING_CLOSED;
+  const leftUsd = VOICE_BUDGET_USD - roundUsd(closed.deepgramUsd + cappedUsd(sessions));
   if (session.engine === CAPPED_ENGINE && leftUsd <= 0) return { ok: false, refused: "budget" };
-  const open = sessions.filter((s) => s.ms === undefined && now - (s.lastSeenAt ?? s.startedAt) < STALE_MS);
-  if (open.length >= MAX_OPEN_SESSIONS) return { ok: false, refused: "busy" };
+  if (openSessions(sessions, now).length >= MAX_OPEN_SESSIONS) return { ok: false, refused: "busy" };
   kv.put("voice", [...sessions, { ...session, lastSeenAt: session.startedAt }]);
   return { ok: true, leftUsd };
+}
+
+/**
+ * Merges a report into the session with the same id, also inside LlmBudget. A session unknown
+ * here is created only with its engine and start, or it would count as nothing spent.
+ */
+export function recordVoiceSession(kv, session) {
+  const sessions = kv.get("voice") ?? [];
+  const at = sessions.findIndex((s) => s.id === session.id);
+  if (at < 0 && !(session.engine && typeof session.startedAt === "number")) return false;
+  if (at < 0) sessions.push(session);
+  else sessions[at] = { ...sessions[at], ...session };
+
+  const done = sessions.filter(settled);
+  if (done.length) {
+    const closed = kv.get("voiceClosed") ?? NOTHING_CLOSED;
+    kv.put("voiceClosed", {
+      ms: closed.ms + done.reduce((sum, s) => sum + lengthOf(s), 0),
+      usd: roundUsd(closed.usd + done.reduce((sum, s) => sum + usdOf(s), 0)),
+      deepgramUsd: roundUsd(closed.deepgramUsd + cappedUsd(done)),
+    });
+  }
+  kv.put("voice", sessions.filter((s) => !settled(s)));
+  return true;
 }
 
 /**
@@ -89,12 +127,21 @@ export function voiceSession(env, ctx, key, engine) {
   let conversationId = null;
   let ended = false;
   const failed = (reason) => (error) => meterError(reason, { keyId: key.id, engine, session: id, detail: detailOf(error) });
+  // One after another, so a late report cannot land before the end; each carries the engine
+  // and start, so the meter can recreate the session if it was dropped.
+  let queue = Promise.resolve();
+  const send = (fields) => {
+    const sent = queue.then(() =>
+      meter(env, key.id, "voice", { session: { id, engine, startedAt, ...fields }, expiresAt: key.record.expiresAt }));
+    queue = sent.catch(() => {});
+    return sent;
+  };
   const write = (fields) => {
-    const done = meter(env, key.id, "voice", { session: { id, ...fields }, expiresAt: key.record.expiresAt })
-      .catch(failed("voice_meter_write_failed"));
+    const done = send(fields).catch(failed("voice_meter_write_failed"));
     ctx?.waitUntil?.(done);
   };
   return {
+    startedAt,
     get named() {
       return conversationId !== null;
     },
@@ -118,7 +165,7 @@ export function voiceSession(env, ctx, key, engine) {
       conversationId = providerId;
       write({ conversationId });
     },
-    seen: () => meter(env, key.id, "voice", { session: { id, lastSeenAt: Date.now() } }),
+    seen: () => send({ lastSeenAt: Date.now() }),
     end() {
       if (ended) return;
       ended = true;
@@ -146,39 +193,40 @@ async function elevenLabsBill(env, conversationId) {
   return { costUsd: usd, ms };
 }
 
-const billable = (s, env) =>
+const billable = (s, env, now) =>
   s.engine === "elevenlabs" && s.ms !== undefined && s.conversationId && typeof s.costUsd !== "number" &&
-  env.ELEVENLABS_API_KEY;
+  !(s.billRetryAt > now) && env.ELEVENLABS_API_KEY;
 
 /**
  * { voiceMinutes, voiceUsd, deepgramUsd } for a key, both engines in the first two. A session
- * without a bill yet is estimated at the list price per minute; bills are kept once fetched.
- * Throws when the meter cannot be read.
+ * without a bill yet is estimated at the list price per minute; bills are kept once fetched,
+ * and a lookup that brought none is not repeated for BILL_RETRY_MS. Throws when the meter cannot be read.
  */
 export async function voiceUsage(env, keyId) {
   if (!env.LLM_BUDGET) throw new Error("LLM_BUDGET is not bound");
-  const { voice = [] } = await meter(env, keyId, "read");
+  const { voice = [], voiceClosed: closed = NOTHING_CLOSED } = await meter(env, keyId, "read");
+  const now = Date.now();
   const sessions = await Promise.all(voice.map(async (s) => {
-    if (!billable(s, env)) return s;
+    if (!billable(s, env, now)) return s;
     const bill = await elevenLabsBill(env, s.conversationId).catch(() => null);
-    if (!bill) return s;
-    await meter(env, keyId, "voice", { session: { id: s.id, ...bill } });
-    return { ...s, ...bill };
+    const update = bill ?? { billRetryAt: now + BILL_RETRY_MS };
+    await meter(env, keyId, "voice", { session: { id: s.id, ...update } });
+    return { ...s, ...update };
   }));
 
-  const ms = sessions.reduce((sum, s) => sum + lengthOf(s), 0);
+  const ms = closed.ms + sessions.reduce((sum, s) => sum + lengthOf(s), 0);
   return {
     voiceMinutes: Math.round(ms / 6_000) / 10,
-    voiceUsd: roundUsd(sessions.reduce((sum, s) => sum + usdOf(s), 0)),
-    deepgramUsd: cappedUsd(sessions),
+    voiceUsd: roundUsd(closed.usd + sessions.reduce((sum, s) => sum + usdOf(s), 0)),
+    deepgramUsd: roundUsd(closed.deepgramUsd + cappedUsd(sessions)),
   };
 }
 
 /** Dollars of Deepgram the key has left. Throws when the meter cannot be read. */
 export async function voiceLeftUsd(env, keyId) {
   if (!env.LLM_BUDGET) throw new Error("LLM_BUDGET is not bound");
-  const { voice = [] } = await meter(env, keyId, "read");
-  return VOICE_BUDGET_USD - cappedUsd(voice);
+  const { voice = [], voiceClosed: closed = NOTHING_CLOSED } = await meter(env, keyId, "read");
+  return VOICE_BUDGET_USD - roundUsd(closed.deepgramUsd + cappedUsd(voice));
 }
 
 /** voiceLeftUsd before a new conversation: undefined, and logged, when the meter cannot be read. */
@@ -193,17 +241,20 @@ export async function voiceLeftForNewConversation(env, keyId, engine) {
 
 /**
  * Re-reads the meter while a conversation runs: marks the session seen, ends it when the key is
- * revoked, and for Deepgram when the budget is spent. A failed Deepgram read does not cut the
- * interview: what is left is estimated from the last good read at Deepgram's price. Calls
- * `onEnd(logReason, closeReason)` at most once; returns the function that stops watching.
+ * revoked, and for Deepgram when the budget is spent or the conversation hits its length limit.
+ * A failed Deepgram read does not cut the interview: what is left is estimated from the last
+ * good read at Deepgram's price. Calls `onEnd(logReason, closeReason)` at most once; returns
+ * the function that stops watching.
  */
 export function watchVoiceBudget(env, key, engine, usage, leftUsd, onEnd) {
   const capped = engine === CAPPED_ENGINE;
+  const endsAt = usage.startedAt + MAX_DEEPGRAM_CONVERSATION_MINUTES * 60_000;
   let timer = null;
   let stopped = false;
   let failures = 0;
   let known = { leftUsd, at: Date.now() };
   const finish = (logReason, closeReason) => {
+    if (stopped) return;
     stopped = true;
     onEnd(logReason, closeReason);
   };
@@ -213,18 +264,28 @@ export function watchVoiceBudget(env, key, engine, usage, leftUsd, onEnd) {
       timer = setTimeout(recheck, RECHECK_MS);
       return;
     }
-    const left = known.leftUsd - ((Date.now() - known.at) / 60_000) * PER_MINUTE[engine];
+    const now = Date.now();
+    if (now >= endsAt) return finish("voice_conversation_too_long", VOICE_TOO_LONG_REASON);
+    const left = known.leftUsd - ((now - known.at) / 60_000) * PER_MINUTE[engine];
     if (left <= 0) return finish("voice_budget_exhausted", VOICE_BUDGET_REASON);
     const untilEmpty = (left / PER_MINUTE[engine]) * 60_000;
-    timer = setTimeout(recheck, Math.max(1_000, Math.min(RECHECK_MS, untilEmpty)));
+    timer = setTimeout(recheck, Math.max(1_000, Math.min(RECHECK_MS, untilEmpty, endsAt - now)));
   };
-  const recheck = async () => {
+  const revoked = async () => {
     try {
-      await usage.seen();
       // KV drops an expired key on its own, so a key gone before its expiry is a revoked one;
       // expiry mid-interview must not cut the conversation.
-      const revoked = !(await liveKeyById(key.id, env)) && Date.now() < key.record.expiresAt;
-      if (revoked) return finish("key_invalid", KEY_GONE_REASON);
+      return !(await liveKeyById(key.id, env)) && Date.now() < key.record.expiresAt;
+    } catch (error) {
+      meterError("key_unreadable", { keyId: key.id, engine, detail: detailOf(error) });
+      return false;
+    }
+  };
+  const recheck = async () => {
+    // Before the meter, so a meter that is down does not keep a revoked key talking.
+    if (await revoked()) return finish("key_invalid", KEY_GONE_REASON);
+    try {
+      await usage.seen();
       if (capped) known = { leftUsd: await voiceLeftUsd(env, key.id), at: Date.now() };
       failures = 0;
     } catch (error) {

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import worker, { AddressGuard, LlmBudget } from "./index.js";
-import { DEEPGRAM_USD_PER_MINUTE, ELEVENLABS_USD_PER_CREDIT, ELEVENLABS_USD_PER_MINUTE } from "./voice.js";
+import { BILL_RETRY_MS, DEEPGRAM_USD_PER_MINUTE, ELEVENLABS_USD_PER_CREDIT, ELEVENLABS_USD_PER_MINUTE } from "./voice.js";
 import { ALERT_THRESHOLD, CODES_PER_DAY, CODES_PER_DAY_PER_ADDRESS, KEYS_PER_HOUR, MAX_TRIES } from "./guard.js";
 
 const ORIGIN = "http://localhost:5173";
@@ -715,6 +715,20 @@ describe("voice spending in the admin list", () => {
     await listed(e);
     await listed(e);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not ask again for a bill ElevenLabs did not give, until a while has passed", async () => {
+    const e = keyEnv();
+    await recorded(e, "vibe_voice", { id: "conv_f", conversationId: "conv_f", engine: "elevenlabs", startedAt: 1, ms: 60_000 });
+    const fetchSpy = stubConversations({ conv_f: { status: "processing", metadata: {} } });
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    await listed(e);
+    await listed(e);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    vi.spyOn(Date, "now").mockReturnValue(now + BILL_RETRY_MS + 1);
+    await listed(e);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it("prices Deepgram by socket time, and adds both engines up", async () => {

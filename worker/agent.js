@@ -306,18 +306,22 @@ export function pinModels(settings) {
 }
 
 const WHITESPACE = [0x20, 0x09, 0x0a, 0x0d];
+const BOM = [0xef, 0xbb, 0xbf];
 
-/** Audio is binary and messages are text; a message sent as binary would skip the checks on text. */
-function carriesJson(data) {
+/**
+ * Audio is binary and messages are text; a message sent as binary would skip the checks on
+ * text. Anything that could read as JSON is dropped, at the cost of a rare audio frame.
+ */
+function looksLikeJson(data) {
   const bytes = new Uint8Array(data);
-  if (bytes.find((b) => !WHITESPACE.includes(b)) !== 0x7b) return false;
-  try {
-    JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    return true;
-  } catch {
-    return false;
-  }
+  if (BOM.every((b, i) => bytes[i] === b)) return true;
+  return bytes.find((b) => !WHITESPACE.includes(b)) === 0x7b;
 }
+
+/** What the page may say to Deepgram; Settings is rewritten, model changes end the call. */
+const PAGE_MESSAGES = [
+  "Settings", "KeepAlive", "InjectUserMessage", "InjectAgentMessage", "FunctionCallResponse", "UpdatePrompt",
+];
 
 /** Deepgram's Voice Agent, with the API key on our side of the socket and the models pinned. */
 export function handleDeepgramSocket(req, env, ctx, tools) {
@@ -329,19 +333,19 @@ export function handleDeepgramSocket(req, env, ctx, tools) {
     headers: { authorization: `Token ${env.DEEPGRAM_API_KEY}` },
     target: () => DEEPGRAM_UPSTREAM,
     fromPage(data, hangUp) {
-      if (typeof data !== "string") return carriesJson(data) ? null : data;
+      if (typeof data !== "string") return looksLikeJson(data) ? null : data;
       let message;
       try {
         message = JSON.parse(data);
       } catch {
-        return data;
+        return null;
       }
-      if (message?.type === "Settings") return JSON.stringify(pinModels(message));
       if (MODEL_CHANGES.includes(message?.type)) {
         hangUp(`${message.type} is not allowed: the models are fixed`);
         return null;
       }
-      return data;
+      if (!PAGE_MESSAGES.includes(message?.type)) return null;
+      return message.type === "Settings" ? JSON.stringify(pinModels(message)) : JSON.stringify(message);
     },
   });
 }

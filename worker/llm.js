@@ -7,7 +7,7 @@
 import { clientIp, withinLimit } from "./signin.js";
 import { liveKey } from "./keys.js";
 import { meter } from "./meter.js";
-import { openVoiceSession } from "./voice.js";
+import { STALE_MS, openSessions, openVoiceSession, recordVoiceSession } from "./voice.js";
 
 export const LLM_PATHS = ["/llm/v1/chat/completions", "/llm/v1/models"];
 
@@ -75,7 +75,8 @@ export function parseBudget(value) {
  * read-modify-writes lose updates, and it allows one write per second per key — while a
  * candidate's server easily fires several calls at once. Storage reads and writes here are
  * synchronous, so check-and-reserve is atomic. It also keeps the key's voice sessions and
- * spent socket tickets (voice.js). The alarm drops all of it when the key expires.
+ * spent socket tickets (voice.js). The alarm drops all of it once the key has expired and no
+ * conversation is running.
  */
 export class LlmBudget {
   constructor(state) {
@@ -87,7 +88,9 @@ export class LlmBudget {
     const { op, micros = 0, limitMicros = 0, expiresAt, session } = body;
     const kv = this.storage.kv;
     const spent = kv.get("spentMicros") ?? 0;
-    if (op === "read") return Response.json({ spentMicros: spent, voice: kv.get("voice") ?? [] });
+    if (op === "read") {
+      return Response.json({ spentMicros: spent, voice: kv.get("voice") ?? [], voiceClosed: kv.get("voiceClosed") });
+    }
 
     if (op === "open") {
       const opened = openVoiceSession(kv, body);
@@ -95,17 +98,11 @@ export class LlmBudget {
       return Response.json(opened);
     }
 
-    // Voice sessions, see voice.js. A partial record merges into the one with the same id,
-    // so a session's end may land before its start without losing either.
     if (op === "voice") {
       if (typeof session?.id !== "string") return Response.json({ error: "session id required" }, { status: 400 });
-      const sessions = kv.get("voice") ?? [];
-      const at = sessions.findIndex((s) => s.id === session.id);
-      if (at < 0) sessions.push(session);
-      else sessions[at] = { ...sessions[at], ...session };
-      kv.put("voice", sessions);
+      const ok = recordVoiceSession(kv, session);
       if (expiresAt) await this.storage.setAlarm(expiresAt);
-      return Response.json({ ok: true });
+      return Response.json({ ok });
     }
 
     if (op === "reserve") {
@@ -126,7 +123,13 @@ export class LlmBudget {
     return Response.json({ error: "unknown op" }, { status: 400 });
   }
 
+  /** A conversation still running past the key's expiry keeps its record, or its spend would start again from zero. */
   async alarm() {
+    const now = Date.now();
+    if (openSessions(this.storage.kv.get("voice") ?? [], now).length) {
+      await this.storage.setAlarm(now + STALE_MS);
+      return;
+    }
     await this.storage.deleteAll();
   }
 }
