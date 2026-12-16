@@ -248,13 +248,13 @@ export async function handleLlm(req, env, ctx, { path, json, refuse }) {
   const live = await liveKey(token, env);
   if (!live) return refused("llm_key_invalid", 401, "invalid interview key", "authentication_error");
   const { id: tokenHash, record } = live;
-  noteActivity(env, ctx, live, "llm");
   if (!(await withinLimit(env.LLM_LIMIT, `key:${tokenHash}`))) {
     return refused("llm_key_rate_limited", 429, "too many requests", "rate_limit_error");
   }
 
   if (path === "/llm/v1/models") {
     if (req.method !== "GET") return json(failure("method not allowed", "invalid_request_error"), 405);
+    noteActivity(env, ctx, live, "llm");
     return json({ object: "list", data: allowedModels(env).map((id) => ({ id, object: "model" })) });
   }
   if (req.method !== "POST") return json(failure("method not allowed", "invalid_request_error"), 405);
@@ -282,6 +282,7 @@ export async function handleLlm(req, env, ctx, { path, json, refuse }) {
     micros: hold,
     limitMicros: toMicros(budget),
     expiresAt: record.expiresAt,
+    activity: "llm",
   });
   if (!reserved.ok) {
     const spent = toUsd(reserved.spentMicros);

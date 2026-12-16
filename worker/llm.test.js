@@ -119,6 +119,34 @@ describe("who may use the LLM proxy", () => {
     expect((await r.json()).choices[0].message.content).toBe("safe");
   });
 
+  it("answers even when the meter will not take the key's activity", async () => {
+    stubOpenRouter();
+    const e = env();
+    const budgets = e.LLM_BUDGET.get;
+    e.LLM_BUDGET.get = (name) => ({
+      fetch: async (url, init) => {
+        if (JSON.parse(init.body).op === "activity") throw new Error("storage unavailable");
+        return budgets(name).fetch(url, init);
+      },
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await worker.fetch(llm(undefined, { path: "/llm/v1/models", method: "GET" }), e)).status).toBe(200);
+    expect((await worker.fetch(llm(ask()), e)).status).toBe(200);
+  });
+
+  it("notes the activity with the reservation, without a call of its own", async () => {
+    stubOpenRouter();
+    const e = env();
+    const ops = [];
+    const budgets = e.LLM_BUDGET.get;
+    e.LLM_BUDGET.get = (name) => ({
+      fetch: (url, init) => (ops.push(JSON.parse(init.body).op), budgets(name).fetch(url, init)),
+    });
+    await worker.fetch(llm(ask()), e);
+    expect(ops).toEqual(["reserve", "settle"]);
+    expect(e.LLM_BUDGET.objects.get(await sha256(KEY)).data.get("activity")).toMatchObject({ kind: "llm" });
+  });
+
   it("sends OpenRouter our key, never the candidate's", async () => {
     const { calls } = stubOpenRouter();
     await worker.fetch(llm(ask()), env());
