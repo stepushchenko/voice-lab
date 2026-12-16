@@ -341,15 +341,15 @@ export function Admin() {
               <table className="adm-table">
                 <thead>
                   <tr>
-                    <th>Candidate</th>
-                    <th>Key</th>
-                    <th>Left</th>
-                    <th>Last activity</th>
-                    <th>LLM</th>
-                    <th>Deepgram</th>
-                    <th>ElevenLabs</th>
-                    <th>Engine</th>
-                    <th className="adm-r">
+                    <th scope="col">Candidate</th>
+                    <th scope="col">Key</th>
+                    <th scope="col">Left</th>
+                    <th scope="col">Last activity</th>
+                    <th scope="col">LLM</th>
+                    <th scope="col">Deepgram</th>
+                    <th scope="col">ElevenLabs</th>
+                    <th scope="col">Engine</th>
+                    <th scope="col" className="adm-r">
                       <span className="adm-sr">Actions</span>
                     </th>
                   </tr>
@@ -461,7 +461,12 @@ function KeyRow({
         </div>
       </td>
       <td className="adm-r adm-full">
-        <button className="adm-revoke" type="button" onClick={onRevoke}>
+        <button
+          className="adm-revoke"
+          type="button"
+          aria-label={`Revoke key for ${k.label || "unnamed"}`}
+          onClick={onRevoke}
+        >
           Revoke
         </button>
       </td>
