@@ -65,6 +65,26 @@ describe("signing out of the admin page", () => {
 });
 
 describe("the key list", () => {
+  it("is a table with a header for every column", async () => {
+    worker();
+    render(<Admin />);
+    await screen.findByText(LISTED.hint);
+
+    expect(screen.getAllByRole("columnheader").map((th) => th.textContent)).toEqual([
+      "Candidate", "Key", "Left", "Last activity", "LLM", "Deepgram", "ElevenLabs", "Engine", "Actions",
+    ]);
+  });
+
+  it("does not call a key that has spent money unused when no activity is on record", async () => {
+    worker(() => Response.json({
+      keys: [{ ...LISTED, spentUsd: 2, budgetUsd: 5, lastActivityAt: null, lastActivityKind: null, conversationEngine: null }],
+    }));
+    render(<Admin />);
+
+    expect(await screen.findByText("No activity recorded yet")).toBeTruthy();
+    expect(screen.queryByText(/not used yet/i)).toBeNull();
+  });
+
   it("is fetched again every minute, so a conversation that ended stops showing as running", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     try {
@@ -75,11 +95,11 @@ describe("the key list", () => {
           : { ...LISTED, lastActivityAt: Date.now() - 150_000, lastActivityKind: "elevenlabs", conversationEngine: null }],
       }));
       render(<Admin />);
-      expect(await screen.findByText("in a conversation now · ElevenLabs")).toBeTruthy();
+      expect(await screen.findByText("In conversation")).toBeTruthy();
 
       talking = false;
       vi.advanceTimersByTime(60_000);
-      expect(await screen.findByText("active 2 min ago · ElevenLabs")).toBeTruthy();
+      expect(await screen.findByText("2 min ago")).toBeTruthy();
     } finally {
       vi.useRealTimers();
     }

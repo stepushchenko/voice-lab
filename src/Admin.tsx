@@ -2,14 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AdminUnauthorized,
   createAdminClient,
-  formatActivity,
+  describeActivity,
+  elevenLabsUsd,
+  formatIssued,
   formatRemaining,
-  formatUsage,
-  nearAnyBudget,
+  formatUsd,
+  meter,
   requestCode,
+  runningOut,
+  unusedEngine,
   verifyCode,
   type InterviewKey,
   type IssuedKey,
+  type Meter,
 } from "./lib/adminKeys";
 import { loadConfig } from "./lib/config";
 import { ENGINE_LABEL } from "./lib/engine";
@@ -243,113 +248,251 @@ export function Admin() {
   }
 
   return (
-    <main className="shell admin-shell">
-      <header className="masthead">
-        <h1>voice-lab admin</h1>
-        <p>Issue a key for the session, revoke it when the session ends.</p>
+    <div className="adm">
+      <header className="adm-topbar">
+        <div className="adm-brand">
+          <i aria-hidden="true" />
+          voice-lab <span>/ admin</span>
+        </div>
+        <span className="adm-sp" />
+        <button className="adm-ghost" type="button" onClick={signOut}>
+          Sign out
+        </button>
       </header>
 
-      <section className="panel">
-        <div className="panel-head">
-          <span className="readout">Issue a key</span>
-          <span className="spacer" />
-          <button className="admin-link" type="button" onClick={signOut}>
-            Sign out
-          </button>
+      <main className="adm-main">
+        <div className="adm-pagehead">
+          <h1>Session keys</h1>
+          <p>Issue a key for the session, revoke it when the session ends.</p>
         </div>
-        <div className="panel-body admin-issue">
-          <label htmlFor="admin-label">Who is it for</label>
-          <input
-            id="admin-label"
-            value={label}
-            placeholder="Candidate name"
-            onChange={(e) => setLabel(e.target.value)}
-          />
 
-          <span className="admin-ttl-label">Valid for</span>
-          <div className="admin-ttl">
-            {TTL_CHOICES.map((h) => (
-              <button
-                key={h}
-                type="button"
-                className="admin-chip"
-                data-on={hours === h}
-                onClick={() => setHours(h)}
-              >
-                {h}h
-              </button>
-            ))}
+        <section className="adm-card adm-issue" aria-label="Issue a key">
+          <div className="adm-field adm-grow">
+            <label className="adm-lbl" htmlFor="admin-label">
+              Candidate
+            </label>
+            <input
+              className="adm-input"
+              id="admin-label"
+              value={label}
+              placeholder="Candidate name"
+              onChange={(e) => setLabel(e.target.value)}
+            />
           </div>
-
-          <span className="admin-ttl-label">Engine</span>
-          <div className="admin-ttl">
-            {(Object.keys(ENGINE_LABEL) as Engine[]).map((e) => (
-              <button
-                key={e}
-                type="button"
-                className="admin-chip"
-                data-on={engine === e}
-                onClick={() => setEngine(e)}
-              >
-                {ENGINE_LABEL[e]}
-              </button>
-            ))}
+          <div className="adm-field">
+            <span className="adm-lbl">Valid for</span>
+            <div className="adm-seg">
+              {TTL_CHOICES.map((h) => (
+                <button key={h} type="button" aria-pressed={hours === h} onClick={() => setHours(h)}>
+                  {h}h
+                </button>
+              ))}
+            </div>
           </div>
-
-          <button className="talk" type="button" onClick={issue} disabled={busy}>
+          <div className="adm-field">
+            <span className="adm-lbl">Engine</span>
+            <div className="adm-seg">
+              {ENGINES.map((e) => (
+                <button key={e} type="button" aria-pressed={engine === e} onClick={() => setEngine(e)}>
+                  {ENGINE_LABEL[e]}
+                </button>
+              ))}
+            </div>
+          </div>
+          <button className="adm-btn" type="button" onClick={issue} disabled={busy}>
             {busy ? "Working…" : "Issue key"}
           </button>
+        </section>
 
-          {fresh && (
-            <div className="admin-fresh">
-              <code>{fresh.token}</code>
-              <button className="admin-copy" type="button" onClick={() => copy(fresh.token)}>
-                {copied ? "Copied" : "Copy"}
-              </button>
+        {error && <p className="admin-error adm-error">{error}</p>}
+
+        {fresh && (
+          <div className="adm-fresh">
+            <b>Key issued</b>
+            <code>{fresh.token}</code>
+            <button className="adm-copy" type="button" onClick={() => copy(fresh.token)}>
+              {copied ? "Copied" : "Copy"}
+            </button>
+            <span className="adm-note">Shown once. Copy it now.</span>
+          </div>
+        )}
+
+        <div className="adm-tablehead">
+          <h2>Active keys</h2>
+          <span className="adm-count">{keys.length}</span>
+          <span className="adm-sp" />
+          <span className="adm-lbl adm-aside">Expired keys disappear on their own</span>
+        </div>
+
+        <section className="adm-card">
+          {keys.length === 0 ? (
+            <div className="adm-empty">
+              <div className="adm-empty-ic" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <circle cx="8" cy="15" r="4" />
+                  <path d="m11 12 9-9m-3 3 3 3" />
+                </svg>
+              </div>
+              <h3>No active keys</h3>
+              <p>Issue one above when a candidate is ready to start. Expired keys disappear on their own.</p>
+            </div>
+          ) : (
+            <div className="adm-tablewrap">
+              <table className="adm-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Candidate</th>
+                    <th scope="col">Key</th>
+                    <th scope="col">Left</th>
+                    <th scope="col">Last activity</th>
+                    <th scope="col">LLM</th>
+                    <th scope="col">Deepgram</th>
+                    <th scope="col">ElevenLabs</th>
+                    <th scope="col">Engine</th>
+                    <th scope="col" className="adm-r">
+                      <span className="adm-sr">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {keys.map((k) => (
+                    <KeyRow
+                      key={k.id}
+                      k={k}
+                      now={now}
+                      busy={busy}
+                      onSwitch={() => switchEngine(k)}
+                      onRevoke={() => revoke(k.id)}
+                    />
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
-          {error && <p className="admin-error">{error}</p>}
-        </div>
-      </section>
+        </section>
+      </main>
+    </div>
+  );
+}
 
-      <section className="panel">
-        <div className="panel-head">
-          <span className="readout">Active keys</span>
+const ENGINES = Object.keys(ENGINE_LABEL) as Engine[];
+
+function KeyRow({
+  k,
+  now,
+  busy,
+  onSwitch,
+  onRevoke,
+}: {
+  k: InterviewKey;
+  now: number;
+  busy: boolean;
+  onSwitch: () => void;
+  onRevoke: () => void;
+}) {
+  const activity = describeActivity(k, now);
+  const elevenLabs = elevenLabsUsd(k);
+  return (
+    <tr>
+      <td className="adm-who-c">
+        <span className="adm-who">
+          {k.label || "unnamed"}
+          <small>{formatIssued(k)}</small>
+        </span>
+      </td>
+      <td data-l="Key">
+        <code className="adm-key">{k.hint}</code>
+      </td>
+      <td data-l="Left" className="adm-left" data-low={runningOut(k.expiresAt, now)}>
+        {formatRemaining(k.expiresAt, now)}
+      </td>
+      <td data-l="Last activity">
+        {activity ? (
+          <span className="adm-act">
+            <span className="adm-dot" data-state={activity.state} />
+            <span data-state={activity.state}>
+              {activity.text}
+              {activity.detail && <span className="adm-sub">{activity.detail}</span>}
+            </span>
+          </span>
+        ) : (
+          <Dash />
+        )}
+      </td>
+      <td data-l="LLM">
+        {k.spentUsd === undefined && k.budgetUsd !== undefined ? (
+          <NoCounter />
+        ) : (
+          <MeterCell m={meter(k.spentUsd, k.budgetUsd)} />
+        )}
+      </td>
+      <td data-l="Deepgram">
+        {k.voiceUnavailable ? (
+          <NoCounter />
+        ) : unusedEngine(k, "deepgram", k.deepgramUsd) ? (
+          <Dash />
+        ) : (
+          <MeterCell m={meter(k.deepgramUsd, k.voiceBudgetUsd)} />
+        )}
+      </td>
+      <td data-l="ElevenLabs">
+        {k.voiceUnavailable ? (
+          <NoCounter />
+        ) : elevenLabs === undefined || unusedEngine(k, "elevenlabs", elevenLabs) ? (
+          <Dash />
+        ) : (
+          <span className="adm-num">{formatUsd(elevenLabs)}</span>
+        )}
+      </td>
+      <td data-l="Engine" className="adm-full">
+        <div className="adm-seg adm-seg-sm">
+          {ENGINES.map((e) => (
+            <button
+              key={e}
+              type="button"
+              aria-pressed={k.engine === e}
+              aria-label={k.engine === e ? undefined : `Switch to ${ENGINE_LABEL[e]}`}
+              disabled={busy}
+              onClick={k.engine === e ? undefined : onSwitch}
+            >
+              {ENGINE_LABEL[e]}
+            </button>
+          ))}
         </div>
-        <div className="panel-body">
-          {keys.length === 0 ? (
-            <p className="hint">No keys issued. Expired ones disappear on their own.</p>
-          ) : (
-            <ul className="admin-list">
-              {keys.map((k) => (
-                <li key={k.id}>
-                  <span className="admin-who">{k.label || "unnamed"}</span>
-                  <code className="admin-token">{k.hint}</code>
-                  <span className="admin-left">{formatRemaining(k.expiresAt, now)}</span>
-                  <span className="admin-spend" data-near={nearAnyBudget(k)}>
-                    {formatUsage(k)}
-                  </span>
-                  <span className="admin-activity">{formatActivity(k, now)}</span>
-                  <span className="admin-engine" data-engine={k.engine}>
-                    {ENGINE_LABEL[k.engine]}
-                  </span>
-                  <button
-                    className="admin-link"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => switchEngine(k)}
-                  >
-                    Switch to {ENGINE_LABEL[k.engine === "deepgram" ? "elevenlabs" : "deepgram"]}
-                  </button>
-                  <button className="admin-link" type="button" onClick={() => revoke(k.id)}>
-                    Revoke
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </section>
-    </main>
+      </td>
+      <td className="adm-r adm-full">
+        <button
+          className="adm-revoke"
+          type="button"
+          aria-label={`Revoke key for ${k.label || "unnamed"}`}
+          onClick={onRevoke}
+        >
+          Revoke
+        </button>
+      </td>
+    </tr>
+  );
+}
+
+const Dash = () => <span className="adm-faint">—</span>;
+
+const NoCounter = () => (
+  <span className="adm-na" title="Usage counter is unavailable">
+    n/a <span className="adm-chip">no counter</span>
+  </span>
+);
+
+function MeterCell({ m }: { m: Meter | null }) {
+  if (!m) return <Dash />;
+  return (
+    <div className="adm-meter" data-level={m.level}>
+      <div className="adm-v">
+        <b>{m.spent}</b>
+        <em>/ {m.budget}</em>
+      </div>
+      <div className="adm-bar">
+        <i style={{ width: `${m.share * 100}%` }} />
+      </div>
+    </div>
   );
 }
