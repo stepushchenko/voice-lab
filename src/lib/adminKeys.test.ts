@@ -192,11 +192,11 @@ describe("last activity of a key", () => {
     expect(describeActivity({ ...key, ...never, spentUsd: 0, voiceUsd: 0 }, now)?.text).toBe("Not used yet");
   });
 
-  it("does not call a key unused once it has spent money", () => {
+  it("says a key that spent money with nothing on record was used before tracking", () => {
     expect(describeActivity({ ...key, ...never, spentUsd: 2, voiceUsd: 0 }, now)?.text)
-      .toBe("No activity recorded yet");
+      .toBe("Used before activity tracking");
     expect(describeActivity({ ...key, ...never, spentUsd: 0, voiceUsd: 0.4 }, now)?.text)
-      .toBe("No activity recorded yet");
+      .toBe("Used before activity tracking");
   });
 
   it("shows nothing for a Worker that does not report activity", () => {
