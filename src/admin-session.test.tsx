@@ -85,6 +85,74 @@ describe("the key list", () => {
     }
   });
 
+  describe("a background fetch that answers late", () => {
+    const NEW = { ...LISTED, id: "b".repeat(64), hint: "vibe_newk…0001", label: "Second Testov" };
+
+    /** The first list answers at once; every later GET waits until `answer` is called. */
+    function slowWorker(onPost: () => Response = () => Response.json({ ok: true })) {
+      const pending: ((keys: unknown[]) => void)[] = [];
+      let first = true;
+      const spy = worker((url, init) => {
+        if ((init?.method ?? "GET") !== "GET") return onPost();
+        if (!url.endsWith("/admin/keys")) return Response.json({ ok: true });
+        if (first) {
+          first = false;
+          return Response.json({ keys: [LISTED] });
+        }
+        return new Promise((resolve) => pending.push((keys) => resolve(Response.json({ keys }))));
+      });
+      return { spy, pending };
+    }
+
+    beforeEach(() => vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] }));
+    afterEach(() => vi.useRealTimers());
+
+    it("brings nothing back after signing out", async () => {
+      const { pending } = slowWorker();
+      render(<Admin />);
+      await screen.findByText(LISTED.hint);
+
+      vi.advanceTimersByTime(60_000);
+      await waitFor(() => expect(pending).toHaveLength(1));
+      fireEvent.click(screen.getByRole("button", { name: /sign out/i }));
+      expect(await screen.findByLabelText(/work email/i)).toBeTruthy();
+
+      pending[0]([LISTED]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(screen.queryByText(LISTED.hint)).toBeNull();
+      expect(screen.getByLabelText(/work email/i)).toBeTruthy();
+    });
+
+    it("does not wipe a key issued while it was on its way", async () => {
+      const { pending } = slowWorker(() => Response.json({ ...NEW, token: FULL_KEY }));
+      render(<Admin />);
+      await screen.findByText(LISTED.hint);
+
+      vi.advanceTimersByTime(60_000);
+      await waitFor(() => expect(pending).toHaveLength(1));
+      fireEvent.click(screen.getByRole("button", { name: /issue key/i }));
+      await waitFor(() => expect(pending).toHaveLength(2));
+      pending[1]([LISTED, NEW]);
+      expect(await screen.findByText(NEW.hint)).toBeTruthy();
+
+      pending[0]([LISTED]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(screen.getByText(NEW.hint), "the older answer does not replace the newer list").toBeTruthy();
+    });
+
+    it("asks once while an answer is still on its way, however many minutes pass", async () => {
+      const { spy, pending } = slowWorker();
+      render(<Admin />);
+      await screen.findByText(LISTED.hint);
+
+      vi.advanceTimersByTime(60_000);
+      vi.advanceTimersByTime(60_000);
+      await waitFor(() => expect(pending).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(calls(spy).filter((c) => c === "GET /admin/keys")).toHaveLength(2);
+    });
+  });
+
   it("shows the masked key the Worker sends", async () => {
     worker();
     render(<Admin />);
