@@ -216,7 +216,7 @@ export interface Activity {
 
 /**
  * The last-activity cell, or null for a Worker that does not report activity. A key that has
- * spent money but has no activity on record is not called unused: the record is what is missing.
+ * spent money with nothing on record was used before the Worker kept activity.
  */
 export function describeActivity(k: InterviewKey, now: number): Activity | null {
   if (k.conversationEngine) {
@@ -227,5 +227,5 @@ export function describeActivity(k: InterviewKey, now: number): Activity | null 
   }
   if (k.lastActivityAt !== null) return null;
   const spent = (k.spentUsd ?? 0) > 0 || (k.voiceUsd ?? 0) > 0;
-  return { state: "none", text: spent ? "No activity recorded yet" : "Not used yet" };
+  return { state: "none", text: spent ? "Used before activity tracking" : "Not used yet" };
 }

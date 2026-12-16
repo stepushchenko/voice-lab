@@ -81,7 +81,7 @@ describe("the key list", () => {
     }));
     render(<Admin />);
 
-    expect(await screen.findByText("No activity recorded yet")).toBeTruthy();
+    expect(await screen.findByText("Used before activity tracking")).toBeTruthy();
     expect(screen.queryByText(/not used yet/i)).toBeNull();
   });
 
