@@ -40,7 +40,14 @@ vi.mock("./lib/pipeline/createSession", () => ({
 
 beforeEach(() => {
   created.length = 0;
-  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 404 }));
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+    String(url).endsWith("/api/bootstrap")
+      ? new Response(JSON.stringify({ falseAlarms: [], resetEpoch: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      : new Response("{}", { status: 404 }),
+  );
 });
 
 afterEach(() => {

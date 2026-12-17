@@ -163,11 +163,19 @@ describe("start failures on the backup engine", () => {
 
   test("the page words a Worker outage on the backup engine as an outage", async () => {
     stored = "vibe_test";
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
-      String(url).endsWith("/engine")
-        ? new Response(JSON.stringify({ engine: "deepgram" }), { status: 200 })
-        : new Response("{}", { status: 404 }),
-    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/api/bootstrap")) {
+        return new Response(JSON.stringify({ falseAlarms: [], resetEpoch: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (target.endsWith("/engine")) {
+        return new Response(JSON.stringify({ engine: "deepgram" }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
     startFails = new WorkerError("/deepgram-token", 502);
     render(<App />);
 

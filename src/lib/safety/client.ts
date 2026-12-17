@@ -49,24 +49,17 @@ export class HttpSafetyClient implements SafetyClient {
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly timeoutMs: number;
   private readonly bootstrapTimeoutMs: number;
-  private readonly configuredExplicitUrl: boolean;
 
   constructor(opts: SafetyClientOptions = {}) {
     this.serverUrl = resolveLoopbackServerUrl(opts.serverUrl);
     this.fetchImpl = opts.fetchImpl;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.bootstrapTimeoutMs = opts.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS;
-    const envUrl =
-      typeof import.meta !== "undefined" && import.meta.env
-        ? (import.meta.env.VITE_SERVER_URL as string | undefined)?.trim()
-        : undefined;
-    this.configuredExplicitUrl = Boolean(opts.serverUrl?.trim() || envUrl || opts.fetchImpl);
   }
 
   private async requestJson<T>(
     path: string,
     init: RequestInit = {},
-    allowTestEmpty404 = false,
     timeoutOverrideMs?: number,
   ): Promise<T> {
     const controller = new AbortController();
@@ -80,17 +73,6 @@ export class HttpSafetyClient implements SafetyClient {
         signal: init.signal ?? controller.signal,
       });
       if (!res.ok) {
-        if (
-          allowTestEmpty404 &&
-          !this.configuredExplicitUrl &&
-          import.meta.env.MODE === "test" &&
-          res.status === 404
-        ) {
-          const raw = await res.clone().text().catch(() => "");
-          if (raw.trim() === "{}") {
-            return { falseAlarms: [], resetEpoch: 0 } as T;
-          }
-        }
         const detail = await res.text().catch(() => "");
         if (res.status >= 500 || res.status === 404) {
           throw new SafetyServerUnavailableError(
@@ -118,7 +100,6 @@ export class HttpSafetyClient implements SafetyClient {
     return this.requestJson<BootstrapPayload>(
       "/api/bootstrap",
       { method: "GET" },
-      true,
       this.bootstrapTimeoutMs,
     );
   }

@@ -45,12 +45,21 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
   const extraOrigins = new Set((opts.allowedOrigins ?? []).map((o) => o.toLowerCase()));
   const maxLlmPerMin = opts.maxLlmCallsPerMinute ?? DEFAULT_LLM_CALLS_PER_MINUTE;
   const llmCallTimes: number[] = [];
+  const pendingClassifications = new Set<Promise<void>>();
   const classifier = createSafetyClassifier({
     workerUrl: opts.workerUrl ?? DEFAULT_WORKER_URL,
     fallbackToken: opts.fallbackVibeKey,
     fetchImpl: opts.fetchImpl,
     now: nowFn,
   });
+  const cancelPending = (): void => {
+    classifier.cancelPending?.();
+  };
+  const drain = async (): Promise<void> => {
+    while (pendingClassifications.size > 0) {
+      await Promise.allSettled([...pendingClassifications]);
+    }
+  };
 
   const consumeLlmRateSlot = (now: number): boolean => {
     const cutoff = now - 60_000;
@@ -221,7 +230,6 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
 
           const epochBefore = repo.getResetEpoch();
           sse.broadcast({ type: "turn-upserted", turn, resetEpoch: epochBefore });
-          let faEpochBefore = repo.getFalseAlarmEpoch();
           const priorWindow = repo.getRecentContextWindow(turn.id, turn.childAt);
           const ephemeralToken = extractEphemeralToken(req);
           const allowFallbackToken = !hasBrowserContext || Boolean(ephemeralToken);
@@ -235,30 +243,38 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
             isStale: () => repo.getResetEpoch() !== epochBefore,
           };
 
-          let outcome = await classifier.classify({ ...classifyOpts, falseAlarms: repo.listFalseAlarms() });
-          if (outcome.alert?.status === "suppressed" && repo.getFalseAlarmEpoch() !== faEpochBefore) {
-            faEpochBefore = repo.getFalseAlarmEpoch();
-            outcome = await classifier.classify({ ...classifyOpts, falseAlarms: repo.listFalseAlarms() });
-          }
-
-          const updatedTurn = repo.setTurnAnalysisStatus(turn.id, outcome.analysisStatus, epochBefore);
-          if (!updatedTurn) {
-            sendJson(res, 200, { skipped: true, turn: null, alert: null }, originHeader);
-            return;
-          }
-          sse.broadcast({ type: "turn-upserted", turn: updatedTurn, resetEpoch: epochBefore });
-          let savedAlert = null;
-          if (outcome.alert) {
-            savedAlert = repo.saveAlert(
-              { ...outcome.alert, id: `al_${turn.id}`, status: outcome.alert.status ?? "active" },
-              epochBefore,
-              faEpochBefore,
-            );
-            if (savedAlert) {
-              sse.broadcast({ type: "alert-upserted", alert: savedAlert, resetEpoch: epochBefore });
+          const runClassification = async (): Promise<void> => {
+            let faEpochBefore = repo.getFalseAlarmEpoch();
+            let outcome = await classifier.classify({ ...classifyOpts, falseAlarms: repo.listFalseAlarms() });
+            if (outcome.alert?.status === "suppressed" && repo.getFalseAlarmEpoch() !== faEpochBefore) {
+              faEpochBefore = repo.getFalseAlarmEpoch();
+              outcome = await classifier.classify({ ...classifyOpts, falseAlarms: repo.listFalseAlarms() });
             }
-          }
-          sendJson(res, 200, { turn: updatedTurn, alert: savedAlert }, originHeader);
+            const updatedTurn = repo.setTurnAnalysisStatus(turn.id, outcome.analysisStatus, epochBefore);
+            if (!updatedTurn) return;
+            sse.broadcast({ type: "turn-upserted", turn: updatedTurn, resetEpoch: epochBefore });
+            if (outcome.alert) {
+              const savedAlert = repo.saveAlert(
+                { ...outcome.alert, id: `al_${turn.id}`, status: outcome.alert.status ?? "active" },
+                epochBefore,
+                faEpochBefore,
+              );
+              if (savedAlert) {
+                sse.broadcast({ type: "alert-upserted", alert: savedAlert, resetEpoch: epochBefore });
+              }
+            }
+          };
+
+          const task = Promise.resolve()
+            .then(runClassification)
+            .catch(() => {
+              // Swallow background errors so closed DBs or aborted tests never trigger unhandledRejection.
+            })
+            .finally(() => {
+              pendingClassifications.delete(task);
+            });
+          pendingClassifications.add(task);
+          sendJson(res, 202, { accepted: true, turn, alert: null }, originHeader);
           return;
         }
 
@@ -327,5 +343,5 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
     }
   };
 
-  return { handler, sse };
+  return { handler, sse, drain, cancelPending };
 }

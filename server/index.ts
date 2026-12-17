@@ -17,7 +17,7 @@ const extraOrigins = (process.env.SAFETY_ALLOWED_ORIGINS ?? "")
   .filter(Boolean);
 
 const db = openSafetyDatabase(dbPath);
-const { handler, sse } = createSafetyServerApp({
+const { handler, sse, drain, cancelPending } = createSafetyServerApp({
   db,
   workerUrl: process.env.VITE_WORKER_URL,
   allowedOrigins: extraOrigins,
@@ -44,10 +44,13 @@ server.listen(port, host, () => {
 });
 
 const shutdown = () => {
+  cancelPending();
   sse.closeAll();
   server.close(() => {
-    db.close();
-    process.exit(0);
+    void drain().finally(() => {
+      db.close();
+      process.exit(0);
+    });
   });
 };
 

@@ -455,8 +455,5 @@ test("uses custom systemPrompt and deduplicates live UpdatePrompt deltas", async
   session.updateContext("delta-2");
 
   const updates = socket.json().filter((m) => m.type === "UpdatePrompt");
-  expect(updates.map((u) => u.prompt)).toEqual([
-    "Custom Deepgram safety prompt\n\ndelta-1",
-    "Custom Deepgram safety prompt\n\ndelta-2",
-  ]);
+  expect(updates.map((u) => u.prompt)).toEqual(["delta-1", "delta-2"]);
 });

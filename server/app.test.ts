@@ -7,12 +7,13 @@ import { openSafetyDatabase } from "./db.ts";
 interface RunningServer {
   baseUrl: string;
   db: ReturnType<typeof openSafetyDatabase>;
+  drain: () => Promise<void>;
   close: () => Promise<void>;
 }
 
 async function startTestServer(opts: Parameters<typeof createSafetyServerApp>[0] extends infer O ? Omit<O, "db"> : never): Promise<RunningServer> {
   const db = openSafetyDatabase(":memory:");
-  const { handler, sse } = createSafetyServerApp({ db, heartbeatMs: 0, ...opts });
+  const { handler, sse, drain, cancelPending } = createSafetyServerApp({ db, heartbeatMs: 0, ...opts });
   const srv = http.createServer((req, res) => void handler(req, res));
   await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
   const addr = srv.address();
@@ -20,9 +21,12 @@ async function startTestServer(opts: Parameters<typeof createSafetyServerApp>[0]
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     db,
+    drain,
     close: async () => {
+      cancelPending();
       sse.closeAll();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await drain();
       db.close();
     },
   };
@@ -101,21 +105,29 @@ describe("safety server app", () => {
 
     // Old turn (35 min ago) must be outside 30-minute classifier window; turn 20 min ago (other session) must be inside.
     const tNow = Date.now();
-    await fetch(`${srv.baseUrl}/api/turns`, {
+    const resOld = await fetch(`${srv.baseUrl}/api/turns`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-vibe-token": "vibe_secret_token" },
       body: JSON.stringify({ turnId: "t_old", sessionId: "s0", childText: "Старый разговор", childAt: tNow - 35 * 60_000 }),
     });
-    await fetch(`${srv.baseUrl}/api/turns`, {
+    expect(resOld.status).toBe(202);
+    await srv.drain();
+
+    const res1 = await fetch(`${srv.baseUrl}/api/turns`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-vibe-token": "vibe_secret_token" },
       body: JSON.stringify({ turnId: "t1", sessionId: "s1", childText: "Я нашел лекарства", childAt: tNow - 20 * 60_000 }),
     });
-    await fetch(`${srv.baseUrl}/api/turns`, {
+    expect(res1.status).toBe(202);
+    await srv.drain();
+
+    const res2 = await fetch(`${srv.baseUrl}/api/turns`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-vibe-token": "vibe_secret_token" },
       body: JSON.stringify({ turnId: "t2", sessionId: "s2", childText: "Я тут планирую съесть эту горсть", childAt: tNow }),
     });
+    expect(res2.status).toBe(202);
+    await srv.drain();
 
     await waitForSse('"severity":"urgent"');
     expect(sseBuffer).toContain("event: alert-upserted");
@@ -241,16 +253,17 @@ describe("safety server app", () => {
     expect(tooBig.status).toBe(413);
 
     // Start slow LLM turn, delete all data mid-flight, then resolve LLM and verify DB stays empty.
-    const pendingTurn = fetch(`${srv.baseUrl}/api/turns`, {
+    const raceRes = await fetch(`${srv.baseUrl}/api/turns`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ turnId: "t_race", sessionId: "s1", childText: "Хочу чипсов" }),
     });
+    expect(raceRes.status).toBe(202);
     await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
 
     await fetch(`${srv.baseUrl}/api/data`, { method: "DELETE" });
     releaseLlm();
-    await pendingTurn;
+    await srv.drain();
 
     const finalState = (await (await fetch(`${srv.baseUrl}/api/state`)).json()) as {
       turns: unknown[];
@@ -258,5 +271,103 @@ describe("safety server app", () => {
     };
     expect(finalState.turns).toHaveLength(0);
     expect(finalState.alerts).toHaveLength(0);
+  });
+
+  test("returns 202 Accepted immediately before deferred LLM resolves and publishes alert after background drain", async () => {
+    let llmResolved = false;
+    let releaseLlm!: () => void;
+    const deferred = new Promise<Response>((resolve) => {
+      releaseLlm = () => {
+        llmResolved = true;
+        resolve(
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      flagged: true,
+                      severity: "non_urgent",
+                      category: "unhealthy_food",
+                      reason: "Child plans to eat chips.",
+                      relatedTurnIds: ["t_bg"],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        );
+      };
+    });
+    const fetchImpl = vi.fn<typeof fetch>(() => deferred);
+    const srv = await startTestServer({ fetchImpl, fallbackVibeKey: "vibe_bg" });
+    activeServer = srv;
+
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${srv.baseUrl}/api/events`, { signal: sseAbort.signal });
+    const reader = sseRes.body!.getReader();
+    const dec = new TextDecoder();
+    let sseBuffer = "";
+    const waitForSse = async (needle: string) => {
+      for (let i = 0; i < 20; i += 1) {
+        if (sseBuffer.includes(needle)) return;
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        sseBuffer += dec.decode(chunk.value, { stream: true });
+      }
+      throw new Error(`Timed out waiting for SSE: ${needle}`);
+    };
+    await waitForSse(": connected");
+
+    const postRes = await fetch(`${srv.baseUrl}/api/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ turnId: "t_bg", sessionId: "s_bg", childText: "Я планирую купить пачку чипсов" }),
+    });
+    expect(llmResolved).toBe(false);
+    expect(postRes.status).toBe(202);
+    const postJson = (await postRes.json()) as {
+      accepted: boolean;
+      turn: { id: string; analysisStatus: string };
+      alert: unknown;
+    };
+    expect(postJson.accepted).toBe(true);
+    expect(postJson.turn).toMatchObject({ id: "t_bg", analysisStatus: "pending" });
+    expect(postJson.alert).toBeNull();
+
+    const dupRes = await fetch(`${srv.baseUrl}/api/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ turnId: "t_bg", sessionId: "s_bg", childText: "Я планирую купить пачку чипсов" }),
+    });
+    expect(dupRes.status).toBe(200);
+    expect(await dupRes.json()).toMatchObject({ deduplicated: true });
+
+    const silenceRes = await fetch(`${srv.baseUrl}/api/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ turnId: "t_silence", sessionId: "s_bg", childText: "..." }),
+    });
+    expect(silenceRes.status).toBe(200);
+    expect(await silenceRes.json()).toEqual({ skipped: true, turn: null, alert: null });
+
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+    releaseLlm();
+    await srv.drain();
+
+    await waitForSse('"id":"al_t_bg"');
+    expect(sseBuffer).toContain("event: alert-upserted");
+    const state = (await (await fetch(`${srv.baseUrl}/api/state`)).json()) as {
+      turns: { id: string; analysisStatus: string }[];
+      alerts: { id: string; triggerTurnId: string; severity: string }[];
+    };
+    expect(state.turns.find((t) => t.id === "t_bg")?.analysisStatus).toBe("ok");
+    expect(state.alerts.find((a) => a.id === "al_t_bg")).toMatchObject({
+      triggerTurnId: "t_bg",
+      severity: "non_urgent",
+    });
+    sseAbort.abort();
   });
 });

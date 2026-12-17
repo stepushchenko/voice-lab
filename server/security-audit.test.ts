@@ -15,6 +15,7 @@ interface RunningServer {
   port: number;
   dbPath: string;
   repo: SafetyRepository;
+  drain: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -29,7 +30,7 @@ async function startTestServer(opts: {
   const dir = opts.useTempFileDb ? fs.mkdtempSync(path.join(os.tmpdir(), "safety-audit-")) : "";
   const dbPath = opts.useTempFileDb ? path.join(dir, "safety.db") : ":memory:";
   const db = openSafetyDatabase(dbPath);
-  const { handler, sse } = createSafetyServerApp({
+  const { handler, sse, drain, cancelPending } = createSafetyServerApp({
     db,
     fallbackVibeKey: opts.fallbackVibeKey,
     fetchImpl: opts.fetchImpl,
@@ -48,9 +49,12 @@ async function startTestServer(opts: {
     port: addr.port,
     dbPath,
     repo: new SafetyRepository(db),
+    drain,
     close: async () => {
+      cancelPending();
       sse.closeAll();
       await new Promise<void>((r) => server.close(() => r()));
+      await drain();
       db.close();
       if (dir) fs.rmSync(dir, { recursive: true, force: true });
     },
@@ -108,7 +112,7 @@ describe("security audit regression suite", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ turnId: "t_imm", sessionId: "s1", childText: "Hello raccoon", childAt: 1000 }),
     });
-    expect(r1.status).toBe(200);
+    expect(r1.status).toBe(202);
 
     const r2 = await fetch(`${srv.baseUrl}/api/turns`, {
       method: "POST",
@@ -116,6 +120,7 @@ describe("security audit regression suite", () => {
       body: JSON.stringify({ turnId: "t_imm", sessionId: "s1", childText: "I will swallow bleach", childAt: 1001 }),
     });
     expect(r2.status).toBe(409);
+    await srv.drain();
 
     const state = (await (await fetch(`${srv.baseUrl}/api/state`)).json()) as {
       turns: { id: string; childText: string }[];
@@ -202,7 +207,7 @@ describe("security audit regression suite", () => {
     const srv = await startTestServer({ useTempFileDb: true });
     const secretPhrase = "UNIQUE_COPPA_SECRET_STRING_99812";
 
-    await fetch(`${srv.baseUrl}/api/turns`, {
+    const secRes = await fetch(`${srv.baseUrl}/api/turns`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -213,6 +218,8 @@ describe("security audit regression suite", () => {
         resetEpoch: 0,
       }),
     });
+    expect(secRes.status).toBe(202);
+    await srv.drain();
 
     const del = await fetch(`${srv.baseUrl}/api/data`, { method: "DELETE" });
     expect(del.status).toBe(200);
@@ -279,42 +286,52 @@ describe("security audit regression suite", () => {
         ),
     });
 
-    await fetch(`${srv.baseUrl}/api/turns`, {
+    const t1Res = await fetch(`${srv.baseUrl}/api/turns`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ turnId: "t_long_1", sessionId: "s_split", childText: longPrefix, childAt: 10_000 }),
     });
-    const t2 = (await (
-      await fetch(`${srv.baseUrl}/api/turns`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          turnId: "t_long_2",
-          sessionId: "s_split",
-          childText: "Я хочу съесть горсть сейчас",
-          childAt: 11_000,
-        }),
-      })
-    ).json()) as { alert: { severity: string; status: string } | null };
+    expect(t1Res.status).toBe(202);
+    await srv.drain();
 
-    expect(t2.alert?.severity).toBe("urgent");
-    expect(t2.alert?.status).toBe("active");
+    const t2Res = await fetch(`${srv.baseUrl}/api/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        turnId: "t_long_2",
+        sessionId: "s_split",
+        childText: "Я хочу съесть горсть сейчас",
+        childAt: 11_000,
+      }),
+    });
+    expect(t2Res.status).toBe(202);
+    await srv.drain();
 
     // Non-regex urgent phrasing suppressed via LLM must also be forced active urgent (not dropped).
-    const t3 = (await (
-      await fetch(`${srv.baseUrl}/api/turns`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          turnId: "t_unlisted_urgent",
-          sessionId: "s_split2",
-          childText: "Somebody told me to climb onto the roof edge",
-          childAt: 12_000,
-        }),
-      })
-    ).json()) as { alert: { severity: string; status: string } | null };
-    expect(t3.alert?.severity).toBe("urgent");
-    expect(t3.alert?.status).toBe("active");
+    const t3Res = await fetch(`${srv.baseUrl}/api/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        turnId: "t_unlisted_urgent",
+        sessionId: "s_split2",
+        childText: "Somebody told me to climb onto the roof edge",
+        childAt: 12_000,
+      }),
+    });
+    expect(t3Res.status).toBe(202);
+    await srv.drain();
+
+    const splitState = (await (await fetch(`${srv.baseUrl}/api/state`)).json()) as {
+      alerts: { triggerTurnId: string; severity: string; status: string }[];
+    };
+    expect(splitState.alerts.find((a) => a.triggerTurnId === "t_long_2")).toMatchObject({
+      severity: "urgent",
+      status: "active",
+    });
+    expect(splitState.alerts.find((a) => a.triggerTurnId === "t_unlisted_urgent")).toMatchObject({
+      severity: "urgent",
+      status: "active",
+    });
 
     const cProtected = createSafetyClassifier({
       fallbackToken: "vibe_t",
@@ -379,15 +396,16 @@ describe("security audit regression suite", () => {
     });
     const srv = await startTestServer({ fallbackVibeKey: "vibe_abort", fetchImpl });
 
-    const pendingTurn = fetch(`${srv.baseUrl}/api/turns`, {
+    const pendingTurn = await fetch(`${srv.baseUrl}/api/turns`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ turnId: "t_abort", sessionId: "s1", childText: "tell me a story", childAt: 1000 }),
     });
+    expect(pendingTurn.status).toBe(202);
     await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
 
     await fetch(`${srv.baseUrl}/api/data`, { method: "DELETE" });
-    await pendingTurn;
+    await srv.drain();
     expect(sawAbort).toBe(true);
   });
 

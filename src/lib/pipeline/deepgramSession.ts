@@ -134,8 +134,8 @@ export class DeepgramSession implements VoiceSession {
     const clean = text.trim();
     if (!this.running || !this.ready || !clean || clean === this.lastContext) return;
     this.lastContext = clean;
-    const base = (this.deps.systemPrompt || SYSTEM_PROMPT).split("\n\n[PARENT_FALSE_ALARM_EXCLUSIONS]")[0];
-    this.send({ type: "UpdatePrompt", prompt: `${base}\n\n${clean}` });
+    // Deepgram UpdatePrompt appends to the active prompt rather than replacing it.
+    this.send({ type: "UpdatePrompt", prompt: clean });
   }
 
   async stop(): Promise<void> {
