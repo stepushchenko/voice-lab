@@ -11,6 +11,9 @@ import {
   unusedEngine,
   requestCode,
   verifyCode,
+  withPending,
+  NO_PENDING,
+  type InterviewKey,
 } from "./adminKeys";
 
 const URL_BASE = "https://worker.test";
@@ -201,5 +204,50 @@ describe("last activity of a key", () => {
 
   it("shows nothing for a Worker that does not report activity", () => {
     expect(describeActivity(key, now)).toBeNull();
+  });
+});
+
+describe("the list with this admin's own changes", () => {
+  const now = 1_000_000;
+  const row = (id: string, issuedAt = 1): InterviewKey => ({
+    id, hint: `${id}…`, label: id, engine: "elevenlabs", issuedAt, expiresAt: now + 3600_000,
+  });
+  const old = row("old");
+  const fresh = row("fresh", 2);
+
+  it("shows an issued key the list does not have yet", () => {
+    const { keys, pending } = withPending([old], { ...NO_PENDING, issued: [fresh] }, now);
+
+    expect(keys.map((k) => k.id)).toEqual(["fresh", "old"]);
+    expect(pending.issued).toEqual([fresh]);
+  });
+
+  it("shows it once when the list catches up, and stops waiting for it", () => {
+    const { keys, pending } = withPending([fresh, old], { ...NO_PENDING, issued: [fresh] }, now);
+
+    expect(keys.map((k) => k.id)).toEqual(["fresh", "old"]);
+    expect(pending.issued).toEqual([]);
+  });
+
+  it("does not bring back an issued key that has expired", () => {
+    const expired = { ...fresh, expiresAt: now - 1 };
+    const { keys, pending } = withPending([old], { ...NO_PENDING, issued: [expired] }, now);
+
+    expect(keys.map((k) => k.id)).toEqual(["old"]);
+    expect(pending.issued).toEqual([]);
+  });
+
+  it("hides a revoked key the list still returns, until the list drops it", () => {
+    const stale = withPending([fresh, old], { ...NO_PENDING, revoked: ["fresh"] }, now);
+    expect(stale.keys.map((k) => k.id)).toEqual(["old"]);
+    expect(stale.pending.revoked).toEqual(["fresh"]);
+
+    expect(withPending([old], stale.pending, now).pending.revoked).toEqual([]);
+  });
+
+  it("does not show a key issued and revoked before the list ever had it", () => {
+    const { keys } = withPending([old], { issued: [fresh], revoked: ["fresh"] }, now);
+
+    expect(keys.map((k) => k.id)).toEqual(["old"]);
   });
 });

@@ -8,13 +8,17 @@ import {
   formatRemaining,
   formatUsd,
   meter,
+  NO_PENDING,
+  pendingRow,
   requestCode,
   runningOut,
   unusedEngine,
   verifyCode,
+  withPending,
   type InterviewKey,
   type IssuedKey,
   type Meter,
+  type PendingChanges,
 } from "./lib/adminKeys";
 import { loadConfig } from "./lib/config";
 import { ENGINE_LABEL } from "./lib/engine";
@@ -52,15 +56,22 @@ export function Admin() {
 
   const { workerUrl } = loadConfig();
 
+  // The Worker stores a key at once but lists it a minute or so later, and likewise for a revoke.
+  const pending = useRef<PendingChanges>(NO_PENDING);
+  const show = useCallback((list: InterviewKey[]) => {
+    const merged = withPending(list, pending.current, Date.now());
+    pending.current = merged.pending;
+    setKeys(merged.keys);
+  }, []);
+
   const refresh = useCallback(
     async (secret: string) => {
       const client = createAdminClient(workerUrl, secret);
-      const list = await client.list();
-      setKeys(list);
+      show(await client.list());
       setAuthed(true);
       setError(null);
     },
-    [workerUrl],
+    [workerUrl, show],
   );
 
   // The session survives a reload the same way the candidate token does — encrypted under
@@ -90,7 +101,7 @@ export function Admin() {
       const version = ++listVersion.current;
       try {
         const list = await createAdminClient(workerUrl, session).list();
-        if (version === listVersion.current) setKeys(list);
+        if (version === listVersion.current) show(list);
       } catch (e) {
         if (e instanceof AdminUnauthorized && version === listVersion.current) setAuthed(false);
       } finally {
@@ -105,7 +116,7 @@ export function Admin() {
       clearInterval(id);
       listVersion.current++;
     };
-  }, [authed, session, workerUrl]);
+  }, [authed, session, workerUrl, show]);
 
   const run = async (fn: () => Promise<void>) => {
     listVersion.current++;
@@ -126,25 +137,27 @@ export function Admin() {
     run(async () => {
       const client = createAdminClient(workerUrl, session);
       const key = await client.issue(hours, label.trim(), engine);
+      pending.current = { ...pending.current, issued: [...pending.current.issued, pendingRow(key)] };
       setFresh(key);
       setCopied(false);
       setLabel("");
-      setKeys(await client.list());
+      show(await client.list());
     });
 
   const revoke = (id: string) =>
     run(async () => {
       const client = createAdminClient(workerUrl, session);
       await client.revoke(id);
+      pending.current = { ...pending.current, revoked: [...pending.current.revoked, id] };
       if (fresh?.id === id) setFresh(null);
-      setKeys(await client.list());
+      show(await client.list());
     });
 
   const switchEngine = (k: InterviewKey) =>
     run(async () => {
       const client = createAdminClient(workerUrl, session);
       await client.setEngine(k.id, k.engine === "deepgram" ? "elevenlabs" : "deepgram");
-      setKeys(await client.list());
+      show(await client.list());
     });
 
   const copy = async (token: string) => {
@@ -159,6 +172,7 @@ export function Admin() {
     clearAdminToken();
     setAuthed(false);
     setSession("");
+    pending.current = NO_PENDING;
     setKeys([]);
     setFresh(null);
   };

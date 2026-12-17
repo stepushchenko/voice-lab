@@ -198,6 +198,34 @@ describe("the key list", () => {
     await waitFor(() => expect(calls(spy)).toContain(`PATCH /admin/keys/${LISTED.id}`));
   });
 
+  describe("while the Worker's list lags behind its writes", () => {
+    const NEW = { ...LISTED, id: "c".repeat(64), hint: "vibe_lagk…0002", label: "Third Testov", issuedAt: 2 };
+
+    it("shows a key just issued even though the list does not have it yet", async () => {
+      worker((_url, init) =>
+        init?.method === "POST" ? Response.json({ ...NEW, token: FULL_KEY }) : Response.json({ keys: [LISTED] }),
+      );
+      render(<Admin />);
+
+      fireEvent.click(await screen.findByRole("button", { name: /issue key/i }));
+
+      expect(await screen.findByRole("button", { name: `Revoke key for ${NEW.label}` })).toBeTruthy();
+      expect(screen.getByText(NEW.hint)).toBeTruthy();
+      expect(screen.getAllByText("Not used yet")).toHaveLength(1);
+    });
+
+    it("drops a revoked key even though the list still returns it", async () => {
+      const spy = worker();
+      render(<Admin />);
+
+      fireEvent.click(await screen.findByRole("button", { name: `Revoke key for ${LISTED.label}` }));
+
+      await waitFor(() => expect(calls(spy).filter((c) => c === "GET /admin/keys")).toHaveLength(2));
+      await waitFor(() => expect(screen.queryByText(LISTED.hint)).toBeNull());
+      expect(screen.getByText("No active keys")).toBeTruthy();
+    });
+  });
+
   it("still shows a freshly issued key in full, so it can be handed to the candidate", async () => {
     worker((_url, init) =>
       init?.method === "POST"

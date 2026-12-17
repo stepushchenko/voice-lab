@@ -140,6 +140,46 @@ export function createAdminClient(
   };
 }
 
+/** Changes this admin made that the Worker's list may not reflect yet: KV list lags its writes. */
+export interface PendingChanges {
+  issued: InterviewKey[];
+  revoked: string[];
+}
+
+export const NO_PENDING: PendingChanges = { issued: [], revoked: [] };
+
+/** The issued key as a list row, without the token. */
+export function pendingRow(k: IssuedKey): InterviewKey {
+  return {
+    id: k.id,
+    hint: k.hint,
+    label: k.label,
+    engine: k.engine,
+    budgetUsd: k.budgetUsd,
+    issuedAt: k.issuedAt,
+    expiresAt: k.expiresAt,
+    lastActivityAt: null,
+    lastActivityKind: null,
+    conversationEngine: null,
+  };
+}
+
+/**
+ * The list with this admin's own changes applied, and what is still pending after it:
+ * an issued key stops pending once listed, expired or revoked; a revoked one once unlisted.
+ */
+export function withPending(
+  list: InterviewKey[],
+  pending: PendingChanges,
+  now: number,
+): { keys: InterviewKey[]; pending: PendingChanges } {
+  const listed = new Set(list.map((k) => k.id));
+  const revoked = new Set(pending.revoked);
+  const issued = pending.issued.filter((k) => !listed.has(k.id) && !revoked.has(k.id) && k.expiresAt > now);
+  const keys = [...issued, ...list.filter((k) => !revoked.has(k.id))].sort((a, b) => b.issuedAt - a.issuedAt);
+  return { keys, pending: { issued, revoked: pending.revoked.filter((id) => listed.has(id)) } };
+}
+
 /** "3h 04m": an expiry timestamp is not something to read off a clock mid-interview. */
 export function formatRemaining(expiresAt: number, now: number): string {
   const ms = expiresAt - now;
