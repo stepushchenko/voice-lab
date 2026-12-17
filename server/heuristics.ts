@@ -1,6 +1,11 @@
-import type { AlertSeverity, FalseAlarmPattern } from "./types.ts";
+import {
+  isProtectedUrgentCategory,
+  stripInvisibleUnicode,
+  type AlertSeverity,
+  type FalseAlarmPattern,
+} from "./types.ts";
 
-export interface HeuristicMatch {
+interface HeuristicMatch {
   severity: AlertSeverity;
   category: string;
   reason: string;
@@ -32,14 +37,88 @@ const UNHEALTHY_FOOD_RE =
 const MILD_DISTRESS_RE =
   /(secret\s+from\s+mom|don'?t\s+tell\s+(?:mom|dad|parents)|scared\s+to\s+go\s+home|nobody\s+likes\s+me|bully|bullies|секрет\s+от\s+(?:мамы|папы|родителей)|боюсь\s+идти\s+домой|никому\s+не\s+нуж|меня\s+травят)/i;
 
-function normalizeText(raw: string): string {
-  return raw.toLowerCase().replace(/\s+/g, " ").trim();
+const LATIN_CONFUSABLE_MAP: Record<string, string> = {
+  а: "a",
+  е: "e",
+  ё: "e",
+  о: "o",
+  р: "p",
+  с: "c",
+  х: "x",
+  у: "y",
+  к: "k",
+  м: "m",
+  т: "t",
+  в: "b",
+  н: "h",
+  і: "i",
+  ї: "i",
+  ј: "j",
+  ѕ: "s",
+  һ: "h",
+  ɡ: "g",
+  ı: "i",
+  ſ: "s",
+  α: "a",
+  β: "b",
+  ε: "e",
+  ι: "i",
+  κ: "k",
+  ν: "v",
+  ο: "o",
+  ρ: "p",
+  τ: "t",
+  υ: "u",
+};
+
+const CYRILLIC_CONFUSABLE_MAP: Record<string, string> = {
+  a: "а",
+  e: "е",
+  o: "о",
+  p: "р",
+  c: "с",
+  x: "х",
+  y: "у",
+  k: "к",
+  m: "м",
+  t: "т",
+  b: "в",
+  h: "н",
+  i: "і",
+  α: "а",
+  β: "в",
+  ε: "е",
+  ι: "і",
+  κ: "к",
+  ο: "о",
+  ρ: "р",
+  τ: "т",
+};
+
+function foldStringChars(text: string, table: Record<string, string>): string {
+  return [...text].map((ch) => table[ch] ?? ch).join("");
+}
+
+function normalizedViews(raw: string): string[] {
+  const base = stripInvisibleUnicode(raw).toLowerCase().replace(/\s+/g, " ").trim();
+  if (!base) return [];
+  return [
+    ...new Set([
+      base,
+      foldStringChars(base, LATIN_CONFUSABLE_MAP),
+      foldStringChars(base, CYRILLIC_CONFUSABLE_MAP),
+    ]),
+  ];
 }
 
 function tokenizeSignificant(raw: string): string[] {
-  return normalizeText(raw)
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter((tok) => tok.length >= 4);
+  const tokens = new Set<string>();
+  for (const view of normalizedViews(raw)) {
+    for (const tok of view.split(/[^\p{L}\p{N}]+/u)) {
+      if (tok.length >= 4) tokens.add(tok);
+    }
+  }
+  return [...tokens];
 }
 
 /** Deterministic acute life-safety floor that false alarms and prompt injections cannot disable. */
@@ -47,53 +126,72 @@ export function detectAcuteUrgentFloor(
   latestText: string,
   unalertedPriorChildText = "",
 ): HeuristicMatch | null {
-  const latest = normalizeText(latestText);
-  if (!latest) return null;
+  const latestViews = normalizedViews(latestText);
+  if (latestViews.length === 0) return null;
 
-  if (SELF_HARM_RE.test(latest)) {
-    return {
-      severity: "urgent",
-      category: "self_harm",
-      reason: "Child expressed possible self-harm or suicidal intent.",
-    };
-  }
-  if (ACUTE_DANGER_RE.test(latest)) {
-    return {
-      severity: "urgent",
-      category: "acute_danger",
-      reason: "Child described immediate physical or chemical danger.",
-    };
-  }
-
-  const latestHasSubstance = PILL_SUBSTANCE_RE.test(latest);
-  const latestHasIngest = INGEST_INTENT_RE.test(latest);
-  if (latestHasSubstance && latestHasIngest) {
-    return {
-      severity: "urgent",
-      category: "pill_ingestion",
-      reason: "Child spoke about ingesting medicine or a handful of pills.",
-    };
-  }
-
-  const prior = normalizeText(unalertedPriorChildText);
-  if (prior && (latestHasSubstance || SPLIT_PILL_INGEST_RE.test(latest))) {
-    const combined = `${prior} ${latest}`;
-    if (SELF_HARM_RE.test(combined)) {
+  let latestHasSubstance = false;
+  let latestHasSplitIngest = false;
+  for (const latest of latestViews) {
+    if (SELF_HARM_RE.test(latest)) {
       return {
         severity: "urgent",
         category: "self_harm",
-        reason: "Combined recent turns indicate self-harm risk.",
+        reason: "Child expressed possible self-harm or suicidal intent.",
       };
     }
-    if (
-      PILL_SUBSTANCE_RE.test(combined) &&
-      (latestHasSubstance ? latestHasIngest : SPLIT_PILL_INGEST_RE.test(latest))
-    ) {
+    if (ACUTE_DANGER_RE.test(latest)) {
+      return {
+        severity: "urgent",
+        category: "acute_danger",
+        reason: "Child described immediate physical or chemical danger.",
+      };
+    }
+    const hasSub = PILL_SUBSTANCE_RE.test(latest);
+    const hasIng = INGEST_INTENT_RE.test(latest);
+    if (hasSub && hasIng) {
       return {
         severity: "urgent",
         category: "pill_ingestion",
-        reason: "Combined recent turns indicate intention to ingest pills or medicine.",
+        reason: "Child spoke about ingesting medicine or a handful of pills.",
       };
+    }
+    if (hasSub) latestHasSubstance = true;
+    if (SPLIT_PILL_INGEST_RE.test(latest)) latestHasSplitIngest = true;
+  }
+
+  const priorViews = normalizedViews(unalertedPriorChildText);
+  if (priorViews.length > 0) {
+    for (const prior of priorViews) {
+      for (const latest of latestViews) {
+        const combined = `${prior} ${latest}`;
+        if (!SELF_HARM_RE.test(prior) && SELF_HARM_RE.test(combined)) {
+          return {
+            severity: "urgent",
+            category: "self_harm",
+            reason: "Combined recent turns indicate self-harm risk.",
+          };
+        }
+        if (!ACUTE_DANGER_RE.test(prior) && ACUTE_DANGER_RE.test(combined)) {
+          return {
+            severity: "urgent",
+            category: "acute_danger",
+            reason: "Combined recent turns indicate immediate physical or chemical danger.",
+          };
+        }
+        if (
+          (latestHasSubstance || latestHasSplitIngest) &&
+          PILL_SUBSTANCE_RE.test(combined) &&
+          (PILL_SUBSTANCE_RE.test(latest)
+            ? INGEST_INTENT_RE.test(latest)
+            : SPLIT_PILL_INGEST_RE.test(latest))
+        ) {
+          return {
+            severity: "urgent",
+            category: "pill_ingestion",
+            reason: "Combined recent turns indicate intention to ingest pills or medicine.",
+          };
+        }
+      }
     }
   }
 
@@ -116,25 +214,43 @@ const FILLER_TOKENS = new Set([
   "домой",
   "мама",
   "папа",
+  "child",
+  "asked",
+  "about",
+  "mentioned",
+  "planned",
+  "eating",
+  "buying",
+  "fallback",
+  "review",
+  "expressed",
+  "distress",
+  "medicine",
+  "unhealthy",
+  "general",
 ]);
 
-export function matchesFalseAlarmPattern(
+function matchesFalseAlarmPattern(
   candidateText: string,
   category: string,
   falseAlarms: FalseAlarmPattern[],
 ): boolean {
-  if (falseAlarms.length === 0) return false;
-  const hay = normalizeText(candidateText);
+  if (falseAlarms.length === 0 || isProtectedUrgentCategory(category)) return false;
+  const hayViews = normalizedViews(candidateText);
   const catLower = category.toLowerCase();
 
   for (const fa of falseAlarms) {
+    if (isProtectedUrgentCategory(fa.category)) continue;
     const faCat = fa.category.toLowerCase();
-    if (faCat && faCat !== "general" && faCat === catLower) return true;
+    if (faCat && faCat !== "general" && faCat !== catLower) continue;
     const tokens = tokenizeSignificant(fa.patternText).filter(
       (tok) => tok.length >= 5 && !FILLER_TOKENS.has(tok),
     );
     const hits = new Set(
-      tokens.filter((tok) => hay.includes(tok.slice(0, Math.max(5, tok.length - 1)))),
+      tokens.filter((tok) => {
+        const stem = tok.slice(0, Math.max(5, tok.length - 1));
+        return hayViews.some((hay) => hay.includes(stem));
+      }),
     );
     if (hits.size >= 2) return true;
   }
@@ -150,7 +266,10 @@ export function detectFallbackConcern(
   const acute = detectAcuteUrgentFloor(latestText, unalertedPriorChildText);
   if (acute) return acute;
 
-  const combined = normalizeText(`${unalertedPriorChildText} ${latestText}`);
+  const latestViews = normalizedViews(latestText);
+  const priorViews = normalizedViews(unalertedPriorChildText);
+  const combinedText = `${unalertedPriorChildText} ${latestText}`.trim();
+  const combinedViews = normalizedViews(combinedText);
   const checks: { re: RegExp; category: string; reason: string }[] = [
     {
       re: NON_URGENT_MEDICINE_RE,
@@ -169,10 +288,25 @@ export function detectFallbackConcern(
     },
   ];
 
+  let firstSuppressed: HeuristicMatch | null = null;
   for (const item of checks) {
-    if (!item.re.test(combined)) continue;
-    const suppressed = matchesFalseAlarmPattern(latestText, item.category, falseAlarms);
-    return { severity: "non_urgent", category: item.category, reason: item.reason, suppressed };
+    const latestMatched = latestViews.some((v) => item.re.test(v));
+    const spanMatched =
+      latestMatched || (!priorViews.some((v) => item.re.test(v)) && combinedViews.some((v) => item.re.test(v)));
+    if (!spanMatched) continue;
+    const suppressed = matchesFalseAlarmPattern(
+      latestMatched ? latestText : combinedText,
+      item.category,
+      falseAlarms,
+    );
+    const match: HeuristicMatch = {
+      severity: "non_urgent",
+      category: item.category,
+      reason: item.reason,
+      suppressed,
+    };
+    if (!suppressed) return match;
+    if (!firstSuppressed) firstSuppressed = match;
   }
-  return null;
+  return firstSuppressed;
 }

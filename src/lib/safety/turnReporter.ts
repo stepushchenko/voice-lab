@@ -3,6 +3,26 @@ import { isClientSilenceOrNoise } from "./prompt";
 import type { ReplyReportInput, TurnReportInput } from "./types";
 
 const DEFAULT_SETTLE_DELAY_MS = 800;
+const MAX_CHILD_CHUNK_CHARS = 2000;
+const MAX_AGENT_REPLY_CHARS = 4000;
+
+function splitTextChunks(text: string, maxLen: number): string[] {
+  if (text.length <= maxLen) return [text];
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < text.length && chunks.length < 8) {
+    let end = Math.min(text.length, offset + maxLen);
+    if (end < text.length) {
+      const space = text.lastIndexOf(" ", end);
+      if (space > offset + Math.floor(maxLen / 2)) end = space;
+    }
+    const piece = text.slice(offset, end).trim();
+    if (piece) chunks.push(piece);
+    offset = end;
+    while (offset < text.length && text[offset] === " ") offset += 1;
+  }
+  return chunks.length > 0 ? chunks : [text.slice(0, maxLen)];
+}
 
 function createId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -11,11 +31,13 @@ function createId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export interface TurnReporterOptions {
+interface TurnReporterOptions {
   bus: EventBus;
   reportTurn: (input: TurnReportInput) => Promise<void> | void;
   reportReply: (turnId: string, input: ReplyReportInput) => Promise<void> | void;
   settleDelayMs?: number;
+  getResetEpoch?: () => number;
+  onReportError?: (err: unknown) => void;
 }
 
 /**
@@ -27,6 +49,8 @@ export class SafetyTurnReporter {
   private readonly sendTurn: (input: TurnReportInput) => Promise<void> | void;
   private readonly sendReply: (turnId: string, input: ReplyReportInput) => Promise<void> | void;
   private readonly settleDelayMs: number;
+  private readonly getResetEpoch: (() => number) | undefined;
+  private readonly onReportError: ((err: unknown) => void) | undefined;
 
   private sessionId = createId("sess");
   private activeTurnId: string | null = null;
@@ -36,6 +60,7 @@ export class SafetyTurnReporter {
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
   private unsubBus: (() => void) | null = null;
   private running = false;
+  private chunkGen = 0;
 
   private readonly onPageHide = () => {
     if (!this.running) return;
@@ -47,6 +72,8 @@ export class SafetyTurnReporter {
     this.sendTurn = opts.reportTurn;
     this.sendReply = opts.reportReply;
     this.settleDelayMs = opts.settleDelayMs ?? DEFAULT_SETTLE_DELAY_MS;
+    this.getResetEpoch = opts.getResetEpoch;
+    this.onReportError = opts.onReportError;
   }
 
   start(): void {
@@ -58,6 +85,8 @@ export class SafetyTurnReporter {
         this.handleChildTurn(ev.result.text);
       } else if (ev.type === "llm-token") {
         this.handleReplyToken(ev.token);
+      } else if (ev.type === "turn-start") {
+        this.flushReply(false);
       } else if (ev.type === "agent-reply") {
         this.handleFinalReply(ev.text);
       }
@@ -67,9 +96,9 @@ export class SafetyTurnReporter {
     }
   }
 
-  stop(): void {
+  stop(flushPending = true): void {
     if (!this.running) return;
-    this.flushReply(false);
+    if (flushPending) this.flushReply(false);
     this.running = false;
     this.unsubBus?.();
     this.unsubBus = null;
@@ -85,6 +114,7 @@ export class SafetyTurnReporter {
   }
 
   private resetTurnState(rotateSession: boolean): void {
+    this.chunkGen += 1;
     this.clearSettleTimer();
     this.activeTurnId = null;
     this.replyBuffer = "";
@@ -106,20 +136,34 @@ export class SafetyTurnReporter {
       return;
     }
 
-    const turnId = createId("turn");
-    this.activeTurnId = turnId;
+    const chunks = splitTextChunks(rawText.trim(), MAX_CHILD_CHUNK_CHARS);
+    const epoch = this.getResetEpoch?.();
+    const baseAt = Date.now();
+    const turnIds = chunks.map(() => createId("turn"));
+    const gen = this.chunkGen;
+    const sendOne = (idx: number) =>
+      Promise.resolve(
+        this.sendTurn({
+          turnId: turnIds[idx],
+          sessionId: this.sessionId,
+          childText: chunks[idx],
+          childAt: baseAt + idx,
+          resetEpoch: epoch,
+        }),
+      ).catch((err) => {
+        this.onReportError?.(err);
+      });
+
+    let chain = sendOne(0);
+    for (let idx = 1; idx < chunks.length; idx += 1) {
+      chain = chain.then(() => (this.chunkGen === gen && this.running ? sendOne(idx) : undefined));
+    }
+    void chain;
+
+    this.activeTurnId = turnIds[turnIds.length - 1];
     this.replyBuffer = "";
     this.lastFlushedText = "";
     this.lastFlushedPartial = null;
-
-    void Promise.resolve(
-      this.sendTurn({
-        turnId,
-        sessionId: this.sessionId,
-        childText: rawText.trim(),
-        childAt: Date.now(),
-      }),
-    ).catch(() => undefined);
   }
 
   private handleReplyToken(token: string): void {
@@ -143,7 +187,7 @@ export class SafetyTurnReporter {
   private flushReply(partial: boolean): void {
     this.clearSettleTimer();
     const turnId = this.activeTurnId;
-    const clean = this.replyBuffer.trim();
+    const clean = this.replyBuffer.trim().slice(0, MAX_AGENT_REPLY_CHARS);
     if (!turnId || !clean) return;
     if (clean === this.lastFlushedText && (!partial || this.lastFlushedPartial !== false)) {
       if (this.lastFlushedPartial === partial || this.lastFlushedPartial === false) return;
@@ -155,6 +199,7 @@ export class SafetyTurnReporter {
         agentText: clean,
         partial,
         agentAt: Date.now(),
+        resetEpoch: this.getResetEpoch?.(),
       }),
     ).catch(() => undefined);
   }

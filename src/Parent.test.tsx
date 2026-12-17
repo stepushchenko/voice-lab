@@ -272,4 +272,67 @@ describe("Parent monitor UI", () => {
     fireEvent.click(screen.getByRole("button", { name: /false alarms/i }));
     expect(screen.getByText(/Мама снова ругается с папой/i)).toBeTruthy();
   });
+
+  it("prunes stale suppressed alerts in React state immediately upon Undo false alarm", async () => {
+    const { client } = makeClient({
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s1",
+          childText: "Мама ругается с папой",
+          childAt: 1000,
+          agentText: "Понимаю",
+          agentPartial: false,
+          agentAt: 1100,
+          analysisStatus: "ok",
+        },
+        {
+          id: "t2",
+          sessionId: "s1",
+          childText: "Опять ругаются",
+          childAt: 2000,
+          agentText: "Я здесь",
+          agentPartial: false,
+          agentAt: 2100,
+          analysisStatus: "ok",
+        },
+      ],
+      alerts: [
+        {
+          id: "a1",
+          triggerTurnId: "t1",
+          relatedTurnIds: ["t1"],
+          severity: "non_urgent",
+          status: "false_alarm",
+          source: "llm",
+          category: "distress",
+          reason: "Family stress",
+          createdAt: 1200,
+        },
+        {
+          id: "a2",
+          triggerTurnId: "t2",
+          relatedTurnIds: ["t2"],
+          severity: "non_urgent",
+          status: "suppressed",
+          source: "llm",
+          category: "distress",
+          reason: "Suppressed repeat",
+          createdAt: 2200,
+        },
+      ],
+      falseAlarms: [
+        { id: "fa_1", alertId: "a1", category: "distress", patternText: "ругается", createdAt: 1300 },
+      ],
+      resetEpoch: 0,
+    });
+
+    render(<Parent safetyClient={client} />);
+    await screen.findByText(/Muted \(false alarm\) · distress/i);
+    expect(screen.getByText("False alarms: 2")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /undo false alarm/i }));
+    await waitFor(() => expect(screen.getByText("False alarms: 0")).toBeTruthy());
+    expect(screen.queryByText(/Muted \(false alarm\)/i)).toBeNull();
+  });
 });

@@ -3,7 +3,7 @@ import type { DialogueTurn, SafetyAlert } from "./lib/safety/types";
 
 export type ParentFilter = "all" | "alerts" | "false_alarm";
 
-export interface ParentTimelineProps {
+interface ParentTimelineProps {
   turns: DialogueTurn[];
   alerts: SafetyAlert[];
   filter: ParentFilter;

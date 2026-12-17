@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-export interface ParentDeleteDialogProps {
+interface ParentDeleteDialogProps {
   open: boolean;
   busy: boolean;
   error: string | null;

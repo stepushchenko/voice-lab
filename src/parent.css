@@ -66,11 +66,6 @@ a.settings-toggle {
   color: #ff7b72;
 }
 
-.parent-btn[data-tone="safe"] {
-  border-color: #56d364;
-  color: #56d364;
-}
-
 .parent-urgent-banner {
   margin-bottom: 12px;
   padding: 12px 14px;

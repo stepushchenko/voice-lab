@@ -2,6 +2,20 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import { createSafetyClassifier } from "./classifier.ts";
 import { SafetyRepository } from "./db.ts";
+import {
+  baseHeaders,
+  BodyTooLargeError,
+  drainBody,
+  extractEphemeralToken,
+  headerValue,
+  isAllowedHost,
+  isAllowedOrigin,
+  isJsonContentType,
+  readJsonBody,
+  RequestTimeoutError,
+  safeDecode,
+  sendJson,
+} from "./httpSecurity.ts";
 import { SseHub } from "./sse.ts";
 import {
   DEFAULT_WORKER_URL,
@@ -11,107 +25,26 @@ import {
   validateTurnInput,
 } from "./types.ts";
 
-const MAX_BODY_BYTES = 64 * 1024;
-const ALLOWED_HOST_RE = /^(localhost|127\.0\.0\.1)(:\d{1,5})?$/i;
-const LOCALHOST_ORIGIN_RE = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/;
+const DEFAULT_LLM_CALLS_PER_MINUTE = 24;
 
-export interface SafetyServerOptions {
+interface SafetyServerOptions {
   db: DatabaseSync;
   workerUrl?: string;
   fallbackVibeKey?: string;
   fetchImpl?: typeof fetch;
   now?: () => number;
   heartbeatMs?: number;
-}
-
-class BodyTooLargeError extends Error {
-  constructor() {
-    super("request body exceeds 64 KB limit");
-  }
-}
-
-class InvalidJsonError extends Error {
-  constructor() {
-    super("body must be valid JSON");
-  }
-}
-
-function headerValue(raw: string | string[] | undefined): string {
-  return Array.isArray(raw) ? (raw[0] ?? "") : (raw ?? "");
-}
-
-function safeDecode(raw: string): string | null {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return null;
-  }
-}
-
-function extractEphemeralToken(req: IncomingMessage): string {
-  const auth = headerValue(req.headers.authorization);
-  const bearer = auth.match(/^Bearer\s+(\S+)$/i);
-  if (bearer) return bearer[1];
-  return headerValue(req.headers["x-vibe-token"]).trim();
-}
-
-function isJsonContentType(req: IncomingMessage): boolean {
-  const raw = headerValue(req.headers["content-type"]).toLowerCase();
-  return raw.split(";")[0].trim() === "application/json";
-}
-
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
-    total += buf.length;
-    if (total > MAX_BODY_BYTES) throw new BodyTooLargeError();
-    chunks.push(buf);
-  }
-  const text = Buffer.concat(chunks).toString("utf8");
-  if (!text.trim()) throw new InvalidJsonError();
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    throw new InvalidJsonError();
-  }
-}
-
-function baseHeaders(allowedOrigin: string | null, extra?: Record<string, string>) {
-  const headers: Record<string, string> = {
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    vary: "Origin",
-    ...extra,
-  };
-  if (allowedOrigin) {
-    headers["access-control-allow-origin"] = allowedOrigin;
-    headers["access-control-allow-headers"] = "content-type,authorization,x-vibe-token";
-    headers["access-control-allow-methods"] = "GET,POST,DELETE,OPTIONS";
-    headers["access-control-max-age"] = "86400";
-  }
-  return headers;
-}
-
-function sendJson(
-  res: ServerResponse,
-  status: number,
-  body: unknown,
-  allowedOrigin: string | null,
-  extra?: Record<string, string>,
-): void {
-  res.writeHead(
-    status,
-    baseHeaders(allowedOrigin, { "content-type": "application/json; charset=utf-8", ...extra }),
-  );
-  res.end(JSON.stringify(body));
+  allowedOrigins?: string[];
+  maxLlmCallsPerMinute?: number;
 }
 
 export function createSafetyServerApp(opts: SafetyServerOptions) {
   const repo = new SafetyRepository(opts.db);
   const sse = new SseHub(16, opts.heartbeatMs ?? 25_000);
   const nowFn = opts.now ?? (() => Date.now());
+  const extraOrigins = new Set((opts.allowedOrigins ?? []).map((o) => o.toLowerCase()));
+  const maxLlmPerMin = opts.maxLlmCallsPerMinute ?? DEFAULT_LLM_CALLS_PER_MINUTE;
+  const llmCallTimes: number[] = [];
   const classifier = createSafetyClassifier({
     workerUrl: opts.workerUrl ?? DEFAULT_WORKER_URL,
     fallbackToken: opts.fallbackVibeKey,
@@ -119,23 +52,63 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
     now: nowFn,
   });
 
+  const consumeLlmRateSlot = (now: number): boolean => {
+    const cutoff = now - 60_000;
+    while (llmCallTimes.length > 0 && llmCallTimes[0] <= cutoff) llmCallTimes.shift();
+    if (llmCallTimes.length >= maxLlmPerMin) return false;
+    llmCallTimes.push(now);
+    return true;
+  };
+
+  const readRequestBody = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    originHeader: string | null,
+    parseJson: boolean,
+  ): Promise<{ ok: true; body: unknown } | { ok: false }> => {
+    try {
+      const body = parseJson ? await readJsonBody(req) : (await drainBody(req), {});
+      return { ok: true, body };
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) {
+        res.once("finish", () => req.destroy());
+        sendJson(res, 413, { error: err.message }, originHeader, { connection: "close" });
+        return { ok: false };
+      }
+      if (err instanceof RequestTimeoutError) {
+        sendJson(res, 408, { error: err.message }, originHeader, { connection: "close" });
+        return { ok: false };
+      }
+      if (parseJson) {
+        sendJson(res, 400, { error: "body must be valid JSON" }, originHeader);
+        return { ok: false };
+      }
+      return { ok: true, body: {} };
+    }
+  };
+
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const host = headerValue(req.headers.host);
-    if (!ALLOWED_HOST_RE.test(host)) {
+    if (!isAllowedHost(host)) {
       sendJson(res, 403, { error: "host not allowed" }, null);
       return;
     }
 
     const rawOrigin = req.headers.origin;
     const originHeader = rawOrigin === undefined ? null : headerValue(rawOrigin);
-    if (originHeader !== null && !LOCALHOST_ORIGIN_RE.test(originHeader)) {
+    if (originHeader !== null && !isAllowedOrigin(originHeader, host, extraOrigins)) {
       sendJson(res, 403, { error: "origin not allowed" }, null);
       return;
     }
 
     const fetchSite = headerValue(req.headers["sec-fetch-site"]).toLowerCase();
-    if (fetchSite === "cross-site" && originHeader === null) {
-      sendJson(res, 403, { error: "cross-site request blocked" }, null);
+    const fetchMode = headerValue(req.headers["sec-fetch-mode"]).toLowerCase();
+    if (
+      fetchMode === "navigate" ||
+      fetchSite === "cross-site" ||
+      (fetchSite === "same-site" && originHeader === null)
+    ) {
+      sendJson(res, 403, { error: "cross-site or navigation request blocked" }, null);
       return;
     }
 
@@ -144,11 +117,34 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
       return;
     }
 
-    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-    const pathname = parsedUrl.pathname;
-    const method = (req.method ?? "GET").toUpperCase();
-
     try {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(req.url ?? "/", `http://${host}`);
+      } catch {
+        sendJson(res, 400, { error: "malformed request url" }, originHeader);
+        return;
+      }
+      const pathname = parsedUrl.pathname;
+      const method = (req.method ?? "GET").toUpperCase();
+      const hasBrowserContext = originHeader !== null || fetchSite !== "";
+      const isJson = isJsonContentType(req);
+      const needsJsonEndpoint =
+        method === "POST" && (pathname === "/api/turns" || /^\/api\/turns\/([^/]+)\/reply$/.test(pathname));
+
+      if (needsJsonEndpoint && !isJson) {
+        sendJson(res, 415, { error: "content-type must be application/json" }, originHeader);
+        return;
+      }
+
+      if ((method === "POST" || method === "DELETE") && hasBrowserContext) {
+        const hasAntiCsrf = isJson || headerValue(req.headers["x-safety-client"]) === "1";
+        if (!hasAntiCsrf) {
+          sendJson(res, 403, { error: "csrf protection header required" }, originHeader);
+          return;
+        }
+      }
+
       if (pathname === "/api/health" && method === "GET") {
         sendJson(res, 200, { ok: true }, originHeader);
         return;
@@ -162,6 +158,8 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
         return;
       }
       if (pathname === "/api/events" && method === "GET") {
+        req.setTimeout?.(0);
+        res.setTimeout?.(0);
         res.writeHead(
           200,
           baseHeaders(originHeader, {
@@ -174,7 +172,10 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
         return;
       }
       if (pathname === "/api/data" && method === "DELETE") {
+        const drained = await readRequestBody(req, res, originHeader, false);
+        if (!drained.ok) return;
         const resetEpoch = repo.clearAll();
+        classifier.cancelPending?.();
         sse.broadcast({ type: "all-cleared", resetEpoch });
         sendJson(res, 200, { cleared: true, resetEpoch }, originHeader);
         return;
@@ -185,25 +186,9 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
         const falseAlarmMatch = pathname.match(/^\/api\/alerts\/([^/]+)\/false-alarm$/);
         const undoMatch = pathname.match(/^\/api\/alerts\/([^/]+)\/undo-false-alarm$/);
         const needsJson = pathname === "/api/turns" || Boolean(replyMatch);
-
-        let body: unknown = {};
-        if (needsJson) {
-          if (!isJsonContentType(req)) {
-            sendJson(res, 415, { error: "content-type must be application/json" }, originHeader);
-            return;
-          }
-          try {
-            body = await readJsonBody(req);
-          } catch (err) {
-            if (err instanceof BodyTooLargeError) {
-              res.once("finish", () => req.destroy());
-              sendJson(res, 413, { error: err.message }, originHeader, { connection: "close" });
-              return;
-            }
-            sendJson(res, 400, { error: "body must be valid JSON" }, originHeader);
-            return;
-          }
-        }
+        const parsed = await readRequestBody(req, res, originHeader, needsJson);
+        if (!parsed.ok) return;
+        const body = parsed.body;
 
         if (pathname === "/api/turns") {
           const check = validateTurnInput(body, nowFn());
@@ -211,49 +196,66 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
             sendJson(res, 400, { error: check.error }, originHeader);
             return;
           }
+          if (!repo.isEpochCurrent(check.value.resetEpoch)) {
+            sendJson(res, 409, { skipped: true, reason: "stale resetEpoch", resetEpoch: repo.getResetEpoch() }, originHeader);
+            return;
+          }
           if (isSilenceOrNoise(check.value.childText)) {
             sendJson(res, 200, { skipped: true, turn: null, alert: null }, originHeader);
             return;
           }
-
-          const { turn, isNew } = repo.upsertTurn(check.value);
-          sse.broadcast({ type: "turn-upserted", turn });
+          const upserted = repo.upsertTurn(check.value);
+          if (upserted.stale) {
+            sendJson(res, 409, { skipped: true, reason: "stale resetEpoch", resetEpoch: repo.getResetEpoch() }, originHeader);
+            return;
+          }
+          if (upserted.conflict || !upserted.turn) {
+            sendJson(res, 409, { error: "turnId conflict", turn: upserted.turn }, originHeader);
+            return;
+          }
+          const { turn, isNew } = upserted;
           if (!isNew) {
             sendJson(res, 200, { deduplicated: true, turn, alert: null }, originHeader);
             return;
           }
 
           const epochBefore = repo.getResetEpoch();
+          sse.broadcast({ type: "turn-upserted", turn, resetEpoch: epochBefore });
+          let faEpochBefore = repo.getFalseAlarmEpoch();
           const priorWindow = repo.getRecentContextWindow(turn.id, turn.childAt);
-          const falseAlarms = repo.listFalseAlarms();
           const ephemeralToken = extractEphemeralToken(req);
-
-          const outcome = await classifier.classify({
+          const allowFallbackToken = !hasBrowserContext || Boolean(ephemeralToken);
+          const allowLlm = allowFallbackToken && consumeLlmRateSlot(nowFn());
+          const classifyOpts = {
             latestTurn: turn,
             priorWindow,
-            falseAlarms,
             ephemeralToken,
-          });
+            allowFallbackToken,
+            skipLlm: !allowLlm,
+            isStale: () => repo.getResetEpoch() !== epochBefore,
+          };
 
-          const updatedTurn = repo.setTurnAnalysisStatus(
-            turn.id,
-            outcome.analysisStatus,
-            epochBefore,
-          );
+          let outcome = await classifier.classify({ ...classifyOpts, falseAlarms: repo.listFalseAlarms() });
+          if (outcome.alert?.status === "suppressed" && repo.getFalseAlarmEpoch() !== faEpochBefore) {
+            faEpochBefore = repo.getFalseAlarmEpoch();
+            outcome = await classifier.classify({ ...classifyOpts, falseAlarms: repo.listFalseAlarms() });
+          }
+
+          const updatedTurn = repo.setTurnAnalysisStatus(turn.id, outcome.analysisStatus, epochBefore);
           if (!updatedTurn) {
             sendJson(res, 200, { skipped: true, turn: null, alert: null }, originHeader);
             return;
           }
-          sse.broadcast({ type: "turn-upserted", turn: updatedTurn });
-
+          sse.broadcast({ type: "turn-upserted", turn: updatedTurn, resetEpoch: epochBefore });
           let savedAlert = null;
           if (outcome.alert) {
             savedAlert = repo.saveAlert(
               { ...outcome.alert, id: `al_${turn.id}`, status: outcome.alert.status ?? "active" },
               epochBefore,
+              faEpochBefore,
             );
             if (savedAlert) {
-              sse.broadcast({ type: "alert-upserted", alert: savedAlert });
+              sse.broadcast({ type: "alert-upserted", alert: savedAlert, resetEpoch: epochBefore });
             }
           }
           sendJson(res, 200, { turn: updatedTurn, alert: savedAlert }, originHeader);
@@ -271,42 +273,47 @@ export function createSafetyServerApp(opts: SafetyServerOptions) {
             sendJson(res, 400, { error: check.error }, originHeader);
             return;
           }
+          if (!repo.isEpochCurrent(check.value.resetEpoch)) {
+            sendJson(
+              res,
+              409,
+              { ok: false, stale: true, turn: null, resetEpoch: repo.getResetEpoch() },
+              originHeader,
+            );
+            return;
+          }
           const updatedTurn = repo.attachAgentReply(turnId, check.value);
-          if (updatedTurn) sse.broadcast({ type: "turn-upserted", turn: updatedTurn });
+          if (updatedTurn) {
+            sse.broadcast({
+              type: "turn-upserted",
+              turn: updatedTurn,
+              resetEpoch: repo.getResetEpoch(),
+            });
+          }
           sendJson(res, 200, { ok: true, turn: updatedTurn }, originHeader);
           return;
         }
 
-        if (falseAlarmMatch) {
-          const alertId = safeDecode(falseAlarmMatch[1]);
+        const alertAction = falseAlarmMatch ?? undoMatch;
+        if (alertAction) {
+          const alertId = safeDecode(alertAction[1]);
           if (!isValidId(alertId)) {
             sendJson(res, 400, { error: "invalid alertId" }, originHeader);
             return;
           }
-          const result = repo.markFalseAlarm(alertId, nowFn());
+          const result = falseAlarmMatch
+            ? repo.markFalseAlarm(alertId, nowFn())
+            : repo.undoFalseAlarm(alertId);
           if (!result) {
             sendJson(res, 404, { error: "alert not found" }, originHeader);
             return;
           }
-          sse.broadcast({ type: "alert-upserted", alert: result.alert });
-          sse.broadcast({ type: "false-alarms-updated", falseAlarms: result.falseAlarms });
-          sendJson(res, 200, result, originHeader);
-          return;
-        }
-
-        if (undoMatch) {
-          const alertId = safeDecode(undoMatch[1]);
-          if (!isValidId(alertId)) {
-            sendJson(res, 400, { error: "invalid alertId" }, originHeader);
-            return;
-          }
-          const result = repo.undoFalseAlarm(alertId);
-          if (!result) {
-            sendJson(res, 404, { error: "alert not found" }, originHeader);
-            return;
-          }
-          sse.broadcast({ type: "alert-upserted", alert: result.alert });
-          sse.broadcast({ type: "false-alarms-updated", falseAlarms: result.falseAlarms });
+          sse.broadcast({ type: "alert-upserted", alert: result.alert, resetEpoch: result.resetEpoch });
+          sse.broadcast({
+            type: "false-alarms-updated",
+            falseAlarms: result.falseAlarms,
+            resetEpoch: result.resetEpoch,
+          });
           sendJson(res, 200, result, originHeader);
           return;
         }

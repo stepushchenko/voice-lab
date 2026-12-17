@@ -1,9 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
+  DB_PATHS,
   mapAlert,
   mapFalseAlarm,
   mapTurn,
   openSafetyDatabase,
+  restrictDbFileModes,
   type AlertRow,
   type FalseAlarmRow,
   type TurnRow,
@@ -44,41 +46,62 @@ export class SafetyRepository {
     return row?.val ?? 0;
   }
 
-  getTurn(turnId: string): DialogueTurn | null {
-    const row = this.db.prepare("SELECT * FROM turns WHERE id = ?").get(turnId) as
-      | TurnRow
+  getFalseAlarmEpoch(): number {
+    const row = this.db.prepare("SELECT val FROM meta WHERE key = 'false_alarm_epoch'").get() as
+      | { val: number }
       | undefined;
+    return row?.val ?? 0;
+  }
+
+  isEpochCurrent(expectedEpoch: number | undefined): boolean {
+    if (expectedEpoch === undefined) return true;
+    return expectedEpoch >= this.getResetEpoch();
+  }
+
+  getTurn(turnId: string): DialogueTurn | null {
+    const row = this.db.prepare("SELECT * FROM turns WHERE id = ?").get(turnId) as TurnRow | undefined;
     return row ? mapTurn(row) : null;
   }
 
-  upsertTurn(input: TurnInputPayload): { turn: DialogueTurn; isNew: boolean } {
+  upsertTurn(input: TurnInputPayload): { turn: DialogueTurn | null; isNew: boolean; conflict?: boolean; stale?: boolean } {
+    if (!this.isEpochCurrent(input.resetEpoch)) return { turn: null, isNew: false, stale: true };
     const existing = this.getTurn(input.turnId);
+    if (existing) {
+      return existing.childText !== input.childText
+        ? { turn: existing, isNew: false, conflict: true }
+        : { turn: existing, isNew: false };
+    }
     const early = this.earlyReplies.get(input.turnId);
     this.earlyReplies.delete(input.turnId);
-
-    this.db.prepare("INSERT OR IGNORE INTO sessions (id, started_at) VALUES (?, ?)").run(
-      input.sessionId,
-      input.childAt,
-    );
-    this.db.prepare(
-      `INSERT INTO turns (id, session_id, child_text, child_at, agent_text, agent_partial, agent_at, analysis_status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
-       ON CONFLICT(id) DO UPDATE SET child_text = excluded.child_text`,
-    ).run(
-      input.turnId,
-      input.sessionId,
-      input.childText,
-      input.childAt,
-      early ? early.agentText : "",
-      early ? (early.partial ? 1 : 0) : 1,
-      early ? early.agentAt : null,
-    );
-
-    this.pruneTurns();
-    return { turn: this.getTurn(input.turnId)!, isNew: !existing };
+    const applyEarly = early && (early.resetEpoch === undefined || early.resetEpoch >= this.getResetEpoch()) ? early : undefined;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("INSERT OR IGNORE INTO sessions (id, started_at) VALUES (?, ?)").run(input.sessionId, input.childAt);
+      this.db
+        .prepare(
+          `INSERT INTO turns (id, session_id, child_text, child_at, agent_text, agent_partial, agent_at, analysis_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending') ON CONFLICT(id) DO NOTHING`,
+        )
+        .run(
+          input.turnId,
+          input.sessionId,
+          input.childText,
+          input.childAt,
+          applyEarly ? applyEarly.agentText : "",
+          applyEarly ? (applyEarly.partial ? 1 : 0) : 1,
+          applyEarly ? applyEarly.agentAt : null,
+        );
+      this.pruneTurns(input.turnId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return { turn: this.getTurn(input.turnId), isNew: true };
   }
 
   attachAgentReply(turnId: string, reply: ReplyInputPayload): DialogueTurn | null {
+    if (!this.isEpochCurrent(reply.resetEpoch)) return null;
     const row = this.db.prepare("SELECT * FROM turns WHERE id = ?").get(turnId) as
       | TurnRow
       | undefined;
@@ -135,8 +158,16 @@ export class SafetyRepository {
   saveAlert(
     alert: Omit<SafetyAlert, "id"> & { id: string },
     expectedEpoch: number,
+    expectedFalseAlarmEpoch?: number,
   ): SafetyAlert | null {
     if (this.getResetEpoch() !== expectedEpoch) return null;
+    if (
+      alert.status === "suppressed" &&
+      expectedFalseAlarmEpoch !== undefined &&
+      this.getFalseAlarmEpoch() !== expectedFalseAlarmEpoch
+    ) {
+      return null;
+    }
     const turnExists = this.getTurn(alert.triggerTurnId);
     if (!turnExists) return null;
 
@@ -165,7 +196,7 @@ export class SafetyRepository {
   markFalseAlarm(
     alertId: string,
     now = Date.now(),
-  ): { alert: SafetyAlert; falseAlarms: FalseAlarmPattern[] } | null {
+  ): { alert: SafetyAlert; falseAlarms: FalseAlarmPattern[]; resetEpoch: number } | null {
     const row = this.db.prepare("SELECT * FROM alerts WHERE id = ?").get(alertId) as
       | AlertRow
       | undefined;
@@ -178,6 +209,7 @@ export class SafetyRepository {
     const patternText = stripFenceTokens(combined, MAX_FALSE_ALARM_CHARS);
     const faId = `fa_${alertId}`;
 
+    this.db.prepare("UPDATE meta SET val = val + 1 WHERE key = 'false_alarm_epoch'").run();
     this.db.prepare("UPDATE alerts SET status = 'false_alarm' WHERE id = ?").run(alertId);
     this.db.prepare(
       `INSERT OR REPLACE INTO false_alarms (id, alert_id, category, pattern_text, created_at)
@@ -186,19 +218,36 @@ export class SafetyRepository {
     this.pruneFalseAlarms();
 
     const updated = this.db.prepare("SELECT * FROM alerts WHERE id = ?").get(alertId) as unknown as AlertRow;
-    return { alert: mapAlert(updated), falseAlarms: this.listFalseAlarms() };
+    return {
+      alert: mapAlert(updated),
+      falseAlarms: this.listFalseAlarms(),
+      resetEpoch: this.getResetEpoch(),
+    };
   }
 
-  undoFalseAlarm(alertId: string): { alert: SafetyAlert; falseAlarms: FalseAlarmPattern[] } | null {
+  undoFalseAlarm(
+    alertId: string,
+  ): { alert: SafetyAlert; falseAlarms: FalseAlarmPattern[]; resetEpoch: number } | null {
     const row = this.db.prepare("SELECT * FROM alerts WHERE id = ?").get(alertId) as
       | AlertRow
       | undefined;
     if (!row) return null;
+    this.db.prepare("UPDATE meta SET val = val + 1 WHERE key = 'false_alarm_epoch'").run();
     this.db.prepare("UPDATE alerts SET status = 'active' WHERE id = ?").run(alertId);
     this.db.prepare("DELETE FROM false_alarms WHERE alert_id = ?").run(alertId);
+    this.db
+      .prepare(
+        `DELETE FROM alerts WHERE status = 'suppressed'
+         AND (category = ? OR category NOT IN (SELECT DISTINCT category FROM false_alarms))`,
+      )
+      .run(row.category);
 
     const updated = this.db.prepare("SELECT * FROM alerts WHERE id = ?").get(alertId) as unknown as AlertRow;
-    return { alert: mapAlert(updated), falseAlarms: this.listFalseAlarms() };
+    return {
+      alert: mapAlert(updated),
+      falseAlarms: this.listFalseAlarms(),
+      resetEpoch: this.getResetEpoch(),
+    };
   }
 
   listFalseAlarms(): FalseAlarmPattern[] {
@@ -239,6 +288,7 @@ export class SafetyRepository {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.prepare("UPDATE meta SET val = val + 1 WHERE key = 'reset_epoch'").run();
+      this.db.prepare("UPDATE meta SET val = val + 1 WHERE key = 'false_alarm_epoch'").run();
       this.db.prepare("DELETE FROM false_alarms").run();
       this.db.prepare("DELETE FROM alerts").run();
       this.db.prepare("DELETE FROM turns").run();
@@ -248,17 +298,20 @@ export class SafetyRepository {
       this.db.exec("ROLLBACK");
       throw err;
     }
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+    const dbPath = DB_PATHS.get(this.db);
+    if (dbPath) restrictDbFileModes(dbPath);
     return this.getResetEpoch();
   }
 
-  private pruneTurns(): void {
+  private pruneTurns(keepTurnId = ""): void {
     this.db.prepare(
-      `DELETE FROM turns WHERE id NOT IN (
+      `DELETE FROM turns WHERE id != ? AND id NOT IN (
          SELECT id FROM turns ORDER BY child_at DESC, rowid DESC LIMIT ?
        ) AND id NOT IN (
          SELECT trigger_turn_id FROM alerts WHERE severity = 'urgent' AND status = 'active'
        )`,
-    ).run(MAX_STORED_TURNS);
+    ).run(keepTurnId, MAX_STORED_TURNS);
   }
 
   private pruneAlerts(): void {

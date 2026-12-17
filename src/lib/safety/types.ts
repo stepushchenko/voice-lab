@@ -49,9 +49,9 @@ export interface ParentStateSnapshot {
 }
 
 export type SafetySseEvent =
-  | { type: "turn-upserted"; turn: DialogueTurn }
-  | { type: "alert-upserted"; alert: SafetyAlert }
-  | { type: "false-alarms-updated"; falseAlarms: FalseAlarmPattern[] }
+  | { type: "turn-upserted"; turn: DialogueTurn; resetEpoch?: number }
+  | { type: "alert-upserted"; alert: SafetyAlert; resetEpoch?: number }
+  | { type: "false-alarms-updated"; falseAlarms: FalseAlarmPattern[]; resetEpoch?: number }
   | { type: "all-cleared"; resetEpoch: number };
 
 export interface TurnReportInput {
@@ -59,12 +59,14 @@ export interface TurnReportInput {
   sessionId: string;
   childText: string;
   childAt: number;
+  resetEpoch?: number;
 }
 
 export interface ReplyReportInput {
   agentText: string;
   partial: boolean;
   agentAt: number;
+  resetEpoch?: number;
 }
 
 export interface SafetyClient {
@@ -73,8 +75,12 @@ export interface SafetyClient {
   loadState(): Promise<ParentStateSnapshot>;
   reportTurn(input: TurnReportInput, vibeToken?: string | null): Promise<void>;
   reportReply(turnId: string, input: ReplyReportInput): Promise<void>;
-  markFalseAlarm(alertId: string): Promise<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[] }>;
-  undoFalseAlarm(alertId: string): Promise<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[] }>;
+  markFalseAlarm(
+    alertId: string,
+  ): Promise<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[]; resetEpoch?: number }>;
+  undoFalseAlarm(
+    alertId: string,
+  ): Promise<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[]; resetEpoch?: number }>;
   clearAllData(): Promise<{ cleared: true; resetEpoch: number }>;
   subscribe(
     onEvent: (event: SafetySseEvent) => void,

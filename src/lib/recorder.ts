@@ -71,6 +71,14 @@ export class Recorder {
     if (this.unsubscribe) this.turns.push(metrics);
   }
 
+  /** Discards in-memory recorded dialogue lines and turn metrics immediately (e.g. parent COPPA wipe). */
+  clear(): void {
+    this.lines = [];
+    this.turns = [];
+    this.startedAt = 0;
+    this.origin = 0;
+  }
+
   /** Returns the recording, or null if nothing happened — an empty fixture is not worth keeping. */
   stop(): RecordedConversation | null {
     this.unsubscribe?.();

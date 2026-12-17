@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createSafetyClient } from "./lib/safety/client";
 import type { DialogueTurn, ParentStateSnapshot, SafetyAlert, SafetyClient } from "./lib/safety/types";
+import {
+  boundParentAlerts,
+  boundParentTurns,
+  pruneStaleSuppressedAlerts,
+} from "./lib/safety/validation";
 import { useAutoDismiss } from "./lib/useAutoDismiss";
 import { ParentDeleteDialog } from "./ParentDeleteDialog";
 import { ParentTimeline, type ParentFilter } from "./ParentTimeline";
@@ -15,7 +20,7 @@ function upsertById<T extends { id: string }>(items: T[], next: T): T[] {
   return copy;
 }
 
-export interface ParentProps {
+interface ParentProps {
   safetyClient?: SafetyClient;
   serverUrl?: string;
 }
@@ -44,6 +49,8 @@ export function Parent({ safetyClient: externalClient, serverUrl }: ParentProps 
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const prevOnlineRef = useRef<boolean | null>(null);
+  const resetEpochRef = useRef(0);
+  const syncSeqRef = useRef(0);
 
   const clearNotice = useCallback(() => setNotice(null), []);
   const clearActionError = useCallback(() => setActionError(null), []);
@@ -51,12 +58,16 @@ export function Parent({ safetyClient: externalClient, serverUrl }: ParentProps 
   useAutoDismiss(actionError, clearActionError);
 
   const syncState = useCallback(async () => {
+    const seq = ++syncSeqRef.current;
     try {
       const next = await client.loadState();
+      if (seq !== syncSeqRef.current || next.resetEpoch < resetEpochRef.current) return;
+      resetEpochRef.current = Math.max(resetEpochRef.current, next.resetEpoch);
       setSnapshot(next);
       setServerOnline(true);
       setLoadError(null);
     } catch (e) {
+      if (seq !== syncSeqRef.current) return;
       setServerOnline(false);
       setLoadError(
         e instanceof Error
@@ -70,14 +81,33 @@ export function Parent({ safetyClient: externalClient, serverUrl }: ParentProps 
     void syncState();
     const unsub = client.subscribe(
       (event) => {
+        if (event.type === "all-cleared") {
+          if (event.resetEpoch > 0 && event.resetEpoch <= resetEpochRef.current) return;
+          syncSeqRef.current += 1;
+          const resolvedEpoch = event.resetEpoch > 0 ? event.resetEpoch : resetEpochRef.current + 1;
+          resetEpochRef.current = Math.max(resetEpochRef.current, resolvedEpoch);
+          setSnapshot({ turns: [], alerts: [], falseAlarms: [], resetEpoch: resolvedEpoch });
+          return;
+        }
+        if (typeof event.resetEpoch === "number" && event.resetEpoch < resetEpochRef.current) {
+          return;
+        }
         if (event.type === "turn-upserted") {
-          setSnapshot((prev) => ({ ...prev, turns: upsertById<DialogueTurn>(prev.turns, event.turn) }));
+          setSnapshot((prev) => ({
+            ...prev,
+            turns: boundParentTurns(upsertById<DialogueTurn>(prev.turns, event.turn), prev.alerts),
+          }));
         } else if (event.type === "alert-upserted") {
-          setSnapshot((prev) => ({ ...prev, alerts: upsertById<SafetyAlert>(prev.alerts, event.alert) }));
+          setSnapshot((prev) => ({
+            ...prev,
+            alerts: boundParentAlerts(upsertById<SafetyAlert>(prev.alerts, event.alert)),
+          }));
         } else if (event.type === "false-alarms-updated") {
-          setSnapshot((prev) => ({ ...prev, falseAlarms: event.falseAlarms }));
-        } else if (event.type === "all-cleared") {
-          setSnapshot({ turns: [], alerts: [], falseAlarms: [], resetEpoch: event.resetEpoch });
+          setSnapshot((prev) => ({
+            ...prev,
+            alerts: pruneStaleSuppressedAlerts(prev.alerts, event.falseAlarms),
+            falseAlarms: event.falseAlarms,
+          }));
         }
       },
       (online) => {
@@ -117,48 +147,61 @@ export function Parent({ safetyClient: externalClient, serverUrl }: ParentProps 
   const latestUrgent = urgentAlerts[0] ?? null;
   const turnMap = useMemo(() => new Map(snapshot.turns.map((t) => [t.id, t])), [snapshot.turns]);
 
-  const handleMarkFalseAlarm = async (alertId: string) => {
+  const updateAlertRule = async (alertId: string, mode: "mark" | "undo") => {
+    const epochBefore = resetEpochRef.current;
     setBusyAlertId(alertId);
     setActionError(null);
     try {
-      const res = await client.markFalseAlarm(alertId);
+      const res =
+        mode === "mark" ? await client.markFalseAlarm(alertId) : await client.undoFalseAlarm(alertId);
+      if (
+        resetEpochRef.current !== epochBefore ||
+        (typeof res.resetEpoch === "number" && res.resetEpoch < resetEpochRef.current)
+      ) {
+        return;
+      }
       setSnapshot((prev) => ({
         ...prev,
-        alerts: upsertById(prev.alerts, res.alert),
+        alerts:
+          mode === "undo"
+            ? pruneStaleSuppressedAlerts(
+                upsertById(prev.alerts, res.alert),
+                res.falseAlarms,
+                res.alert.category,
+              )
+            : upsertById(prev.alerts, res.alert),
         falseAlarms: res.falseAlarms,
       }));
-      setNotice("Marked as false alarm. The voice agent will treat similar topics calmly.");
+      setNotice(
+        mode === "mark"
+          ? "Marked as false alarm. The voice agent will treat similar topics calmly."
+          : "Returned alert to active safety monitoring.",
+      );
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : "Could not mark alert as false alarm.");
+      setActionError(
+        e instanceof Error
+          ? e.message
+          : mode === "mark"
+            ? "Could not mark alert as false alarm."
+            : "Could not undo false-alarm mark.",
+      );
     } finally {
       setBusyAlertId(null);
     }
   };
 
-  const handleUndoFalseAlarm = async (alertId: string) => {
-    setBusyAlertId(alertId);
-    setActionError(null);
-    try {
-      const res = await client.undoFalseAlarm(alertId);
-      setSnapshot((prev) => ({
-        ...prev,
-        alerts: upsertById(prev.alerts, res.alert),
-        falseAlarms: res.falseAlarms,
-      }));
-      setNotice("Returned alert to active safety monitoring.");
-    } catch (e) {
-      setActionError(e instanceof Error ? e.message : "Could not undo false-alarm mark.");
-    } finally {
-      setBusyAlertId(null);
-    }
-  };
+  const handleMarkFalseAlarm = (alertId: string) => updateAlertRule(alertId, "mark");
+  const handleUndoFalseAlarm = (alertId: string) => updateAlertRule(alertId, "undo");
 
   const handleConfirmDelete = async () => {
     setDeleting(true);
     setDeleteError(null);
     try {
       const res = await client.clearAllData();
-      setSnapshot({ turns: [], alerts: [], falseAlarms: [], resetEpoch: res.resetEpoch });
+      syncSeqRef.current += 1;
+      const resolvedEpoch = res.resetEpoch > 0 ? res.resetEpoch : resetEpochRef.current + 1;
+      resetEpochRef.current = Math.max(resetEpochRef.current, resolvedEpoch);
+      setSnapshot({ turns: [], alerts: [], falseAlarms: [], resetEpoch: resolvedEpoch });
       setDeleteOpen(false);
       setNotice("All child dialogue data, alerts, and false-alarm patterns were deleted.");
     } catch (e) {

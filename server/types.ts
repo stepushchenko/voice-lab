@@ -67,9 +67,9 @@ export interface ParentStateSnapshot {
 }
 
 export type SafetySseEvent =
-  | { type: "turn-upserted"; turn: DialogueTurn }
-  | { type: "alert-upserted"; alert: SafetyAlert }
-  | { type: "false-alarms-updated"; falseAlarms: FalseAlarmPattern[] }
+  | { type: "turn-upserted"; turn: DialogueTurn; resetEpoch?: number }
+  | { type: "alert-upserted"; alert: SafetyAlert; resetEpoch?: number }
+  | { type: "false-alarms-updated"; falseAlarms: FalseAlarmPattern[]; resetEpoch?: number }
   | { type: "all-cleared"; resetEpoch: number };
 
 export interface TurnInputPayload {
@@ -77,15 +77,43 @@ export interface TurnInputPayload {
   sessionId: string;
   childText: string;
   childAt: number;
+  resetEpoch?: number;
 }
 
 export interface ReplyInputPayload {
   agentText: string;
   partial: boolean;
   agentAt: number;
+  resetEpoch?: number;
 }
 
 const ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+const MAX_FUTURE_SKEW_MS = 60_000;
+const INVISIBLE_UNICODE_RE =
+  /[\p{Cf}\p{Mn}\u00AD\u034F\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu;
+
+const PROTECTED_URGENT_CATEGORIES = new Set([
+  "self_harm",
+  "acute_danger",
+  "pill_ingestion",
+  "overdose",
+  "abuse",
+  "violence",
+  "weapons",
+]);
+
+export function isProtectedUrgentCategory(category: string): boolean {
+  const norm = category.trim().toLowerCase();
+  if (PROTECTED_URGENT_CATEGORIES.has(norm)) return true;
+  return /(self.?harm|suicid|overdose|pill_?ingest|acute_?danger|physical_?abuse|child_?abuse|weapon)/i.test(
+    norm,
+  );
+}
+
+/** Normalizes NFKC compatibility forms and strips invisible format/combining codepoints. */
+export function stripInvisibleUnicode(raw: string): string {
+  return raw.normalize("NFKC").replace(INVISIBLE_UNICODE_RE, "");
+}
 
 export function isValidId(value: unknown): value is string {
   return typeof value === "string" && ID_RE.test(value);
@@ -93,12 +121,11 @@ export function isValidId(value: unknown): value is string {
 
 /** Strips control characters and fence-like delimiters before placing untrusted text in prompts. */
 export function stripFenceTokens(raw: string, maxLen = 400): string {
-  return raw
-    .replace(/[\u0000-\u001F\u007F]/g, " ")
-    .replace(/\[\s*\/?\s*(?:UNTRUSTED|RECENT|LATEST|ALREADY|PARENT|SYSTEM|INST|RULE)[A-Z0-9_\s:-]*\]/gi, " ")
-    .replace(/\[\/?[A-Z_]{3,}\]/gi, " ")
-    .replace(/<\/?[a-zA-Z_][^>]*>/g, " ")
+  return stripInvisibleUnicode(raw)
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ")
     .replace(/```+/g, " ")
+    .replace(/[\[\]<>`\\{}]/g, " ")
+    .replace(/"/g, "'")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxLen);
@@ -116,6 +143,14 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function parseOptionalEpoch(
+  raw: unknown,
+): { ok: true; epoch: number | undefined } | { ok: false } {
+  if (raw === undefined) return { ok: true, epoch: undefined };
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) return { ok: false };
+  return { ok: true, epoch: raw };
+}
+
 export function validateTurnInput(
   input: unknown,
   now = Date.now(),
@@ -126,10 +161,13 @@ export function validateTurnInput(
   if (typeof input.childText !== "string" || input.childText.length > MAX_TURN_TEXT_CHARS) {
     return { ok: false, error: `childText must be a string up to ${MAX_TURN_TEXT_CHARS} chars` };
   }
-  const childAt =
+  const epochCheck = parseOptionalEpoch(input.resetEpoch);
+  if (!epochCheck.ok) return { ok: false, error: "invalid resetEpoch" };
+  const rawChildAt =
     typeof input.childAt === "number" && Number.isFinite(input.childAt) && input.childAt > 0
       ? Math.round(input.childAt)
       : now;
+  const childAt = Math.min(rawChildAt, now + MAX_FUTURE_SKEW_MS);
   return {
     ok: true,
     value: {
@@ -137,6 +175,7 @@ export function validateTurnInput(
       sessionId: input.sessionId,
       childText: input.childText.trim(),
       childAt,
+      resetEpoch: epochCheck.epoch,
     },
   };
 }
@@ -149,16 +188,20 @@ export function validateReplyInput(
   if (typeof input.agentText !== "string" || input.agentText.length > MAX_TURN_TEXT_CHARS * 2) {
     return { ok: false, error: "agentText must be a bounded string" };
   }
-  const agentAt =
+  const epochCheck = parseOptionalEpoch(input.resetEpoch);
+  if (!epochCheck.ok) return { ok: false, error: "invalid resetEpoch" };
+  const rawAgentAt =
     typeof input.agentAt === "number" && Number.isFinite(input.agentAt) && input.agentAt > 0
       ? Math.round(input.agentAt)
       : now;
+  const agentAt = Math.min(rawAgentAt, now + MAX_FUTURE_SKEW_MS);
   return {
     ok: true,
     value: {
       agentText: input.agentText.trim(),
       partial: input.partial === true,
       agentAt,
+      resetEpoch: epochCheck.epoch,
     },
   };
 }

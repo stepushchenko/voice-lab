@@ -42,13 +42,36 @@ export interface FalseAlarmRow {
   created_at: number;
 }
 
+export const DB_PATHS = new WeakMap<DatabaseSync, string>();
+
+/** Restricts SQLite database and WAL/SHM sidecar permissions to owner-only read/write (0600). */
+export function restrictDbFileModes(dbPath: string): void {
+  if (!dbPath || dbPath === ":memory:") return;
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const file = `${dbPath}${suffix}`;
+    try {
+      if (fs.existsSync(file)) fs.chmodSync(file, 0o600);
+    } catch {
+      // Best effort on filesystems without POSIX chmod support.
+    }
+  }
+}
+
 export function openSafetyDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ":memory:") {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const dir = path.dirname(dbPath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // Best effort on filesystems without POSIX chmod support.
+    }
   }
   const db = new DatabaseSync(dbPath);
+  DB_PATHS.set(db, dbPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA secure_delete = ON;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 3000;
 
@@ -98,6 +121,8 @@ export function openSafetyDatabase(dbPath: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_alerts_trigger_turn ON alerts(trigger_turn_id);
   `);
   db.prepare("INSERT OR IGNORE INTO meta (key, val) VALUES ('reset_epoch', 0)").run();
+  db.prepare("INSERT OR IGNORE INTO meta (key, val) VALUES ('false_alarm_epoch', 0)").run();
+  restrictDbFileModes(dbPath);
   return db;
 }
 

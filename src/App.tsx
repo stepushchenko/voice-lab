@@ -56,13 +56,17 @@ export function App({ safetyClient, serverUrl }: AppProps = {}) {
   /** A start is in flight: each one opens a paid session, so a second press must not. */
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
-  /** Bumped on teardown, so a start that resolves afterwards knows its session was abandoned. */
   const generationRef = useRef(0);
   const mountedRef = useRef(true);
+  const stopReporterRef = useRef<() => void>(() => {});
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      generationRef.current += 1;
+      stopReporterRef.current();
+      void sessionRef.current?.stop();
+      sessionRef.current = null;
     };
   }, []);
   /** Who ended the last conversation, so the transport row can say so. */
@@ -109,13 +113,15 @@ export function App({ safetyClient, serverUrl }: AppProps = {}) {
     generationRef.current += 1;
     const active = sessionRef.current;
     sessionRef.current = null;
+    recorder.clear();
+    recorder.stop();
     if (active?.isRunning) void active.stop();
     setTalking(false);
     setMetrics(null);
     setEndedBy(null);
     setError(null);
     setSavedAs(null);
-  }, []);
+  }, [recorder]);
 
   const safety = useSafetySession({
     bus,
@@ -124,8 +130,10 @@ export function App({ safetyClient, serverUrl }: AppProps = {}) {
     externalClient: safetyClient,
     serverUrl,
     onAllCleared: handleAllCleared,
+    onReportError: (msg) => setError(msg),
   });
   const stopReporter = safety.stopReporter;
+  stopReporterRef.current = stopReporter;
 
   const sessionDeps = useMemo((): SessionDeps => {
     return {
@@ -189,6 +197,7 @@ export function App({ safetyClient, serverUrl }: AppProps = {}) {
     }
     startingRef.current = true;
     setStarting(true);
+    const generation = ++generationRef.current;
     try {
       setEndedBy(null);
       if (recording) {
@@ -197,25 +206,47 @@ export function App({ safetyClient, serverUrl }: AppProps = {}) {
       }
       // Fail-closed: load active parent false-alarm exclusions and verify safety server before spending a voice ticket.
       const bootstrap = await safety.loadBootstrap();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== generationRef.current) {
+        recorder.clear();
+        recorder.stop();
+        return;
+      }
       // An old Worker without the engine route means the default engine, not a failure.
       const current = await transport.engine().catch(() => "elevenlabs" as const);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== generationRef.current) {
+        recorder.clear();
+        recorder.stop();
+        return;
+      }
       setEngine(current);
       engineRef.current = current;
-      const generation = generationRef.current;
       const systemPrompt = safety.buildPrompt(bootstrap.falseAlarms, current);
-      const session = createSession(current, { ...sessionDeps, systemPrompt });
+      let session: VoiceSession | null = null;
+      session = createSession(current, {
+        ...sessionDeps,
+        systemPrompt,
+        onTurn: (turn) => {
+          if (!session || sessionRef.current !== session) return;
+          sessionDeps.onTurn(turn);
+        },
+        onEnded: (reason, message) => {
+          if (!session || sessionRef.current !== session) return;
+          sessionDeps.onEnded(reason, message);
+        },
+      });
       sessionRef.current = session;
       safety.startReporter();
       await session.start();
       // Torn down mid-start: stop() then found nothing open yet, so the session is ours to close.
       if (generation !== generationRef.current) {
-        stopReporter();
+        stopReporter(false);
+        recorder.clear();
+        recorder.stop();
         await session.stop();
         return;
       }
       setTalking(true);
+      safety.syncActiveContext();
     } catch (e) {
       stopReporter();
       setError(startFailureMessage(e, engineRef.current));
@@ -225,16 +256,6 @@ export function App({ safetyClient, serverUrl }: AppProps = {}) {
       setStarting(false);
     }
   };
-
-  useEffect(
-    () => () => {
-      generationRef.current += 1;
-      stopReporter();
-      void sessionRef.current?.stop();
-      sessionRef.current = null;
-    },
-    [sessionDeps, stopReporter],
-  );
 
   return (
     <main className="shell">

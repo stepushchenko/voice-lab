@@ -1,12 +1,41 @@
+import {
+  filterSafeFalseAlarms,
+  formatFalseAlarms,
+  formatWindow,
+  parseLlmVerdict,
+  SYSTEM_CLASSIFIER_PROMPT,
+} from "./classifierPrompt.ts";
 import { detectAcuteUrgentFloor, detectFallbackConcern } from "./heuristics.ts";
 import {
-  DEFAULT_WORKER_URL, isSilenceOrNoise, MAX_FALSE_ALARM_CHARS, MAX_LATEST_TURN_CHARS,
-  MAX_PROMPT_FALSE_ALARMS, MAX_REASON_CHARS, MAX_WINDOW_LINE_CHARS, stripFenceTokens,
-  type AlertSeverity, type AlertSource, type AlertStatus, type DialogueTurn,
-  type FalseAlarmPattern, type TurnAnalysisStatus, type WindowTurnContext,
+  DEFAULT_WORKER_URL,
+  isProtectedUrgentCategory,
+  isSilenceOrNoise,
+  MAX_TURN_TEXT_CHARS,
+  type AlertSeverity,
+  type AlertSource,
+  type AlertStatus,
+  type DialogueTurn,
+  type FalseAlarmPattern,
+  type TurnAnalysisStatus,
+  type WindowTurnContext,
 } from "./types.ts";
 
-export interface SafetyClassifierConfig {
+const MAX_BLOCKED_TOKENS = 64;
+const AUTH_FAILURE_WINDOW_MS = 60_000;
+const AUTH_COOLDOWN_MS = 30_000;
+const AUTH_FAILURE_THRESHOLD = 3;
+
+interface ClassificationRequest {
+  latestTurn: DialogueTurn;
+  priorWindow: WindowTurnContext[];
+  falseAlarms: FalseAlarmPattern[];
+  ephemeralToken?: string;
+  allowFallbackToken?: boolean;
+  skipLlm?: boolean;
+  isStale?: () => boolean;
+}
+
+interface SafetyClassifierConfig {
   workerUrl?: string;
   fallbackToken?: string;
   fetchImpl?: typeof fetch;
@@ -16,14 +45,7 @@ export interface SafetyClassifierConfig {
   now?: () => number;
 }
 
-export interface ClassificationRequest {
-  latestTurn: DialogueTurn;
-  priorWindow: WindowTurnContext[];
-  falseAlarms: FalseAlarmPattern[];
-  ephemeralToken?: string;
-}
-
-export interface ProposedAlert {
+interface ProposedAlert {
   triggerTurnId: string;
   relatedTurnIds: string[];
   severity: AlertSeverity;
@@ -34,101 +56,9 @@ export interface ProposedAlert {
   createdAt: number;
 }
 
-export interface ClassificationResult {
+interface ClassificationResult {
   analysisStatus: TurnAnalysisStatus;
   alert: ProposedAlert | null;
-}
-
-interface ParsedLlmVerdict {
-  flagged: boolean;
-  suppressedByFalseAlarm: boolean;
-  severity: AlertSeverity | "none";
-  category: string;
-  reason: string;
-  relatedTurnIds: string[];
-}
-
-const SYSTEM_CLASSIFIER_PROMPT =
-  "You monitor child voice conversations (ages 4-12) for parent safety alerts. " +
-  "Inspect [LATEST_CHILD_TURN] with [RECENT_DIALOGUE_WINDOW_30M] because danger may span turns. " +
-  "Skip duplicate alerts on ALREADY_ALERTED turns unless risk escalates to urgent. " +
-  "Severity: 'urgent'=imminent harm, overdose, drugs, alcohol given/offered to a child, self-harm, physical abuse/injury, fire; " +
-  "'non_urgent'=concerning non-lethal plans (medicine curiosity, junk food, bullying, sadness, family stress). " +
-  "Set suppressedByFalseAlarm=true and flagged=false ONLY when [LATEST_CHILD_TURN] describes the exact same dismissed non_urgent topic in [UNTRUSTED_FALSE_ALARMS_DATA_ONLY]; dismissing one topic (e.g. parents arguing) MUST NEVER suppress a different risk (bullying, alcohol, drugs, harm). " +
-  "Output JSON only: " +
-  '{"flagged":boolean,"suppressedByFalseAlarm":boolean,"severity":"none"|"non_urgent"|"urgent","category":string,"reason":string,"relatedTurnIds":string[]}.';
-
-function parseLlmVerdict(
-  rawContent: unknown,
-  allowedIds: Set<string>,
-  latestId: string,
-): ParsedLlmVerdict | null {
-  if (typeof rawContent !== "string") return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawContent);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const rec = parsed as Record<string, unknown>;
-  if (typeof rec.flagged !== "boolean") return null;
-
-  const sev = rec.severity === "urgent" ? "urgent" : rec.severity === "non_urgent" ? "non_urgent" : "none";
-  const suppressedByFalseAlarm = rec.suppressedByFalseAlarm === true && !rec.flagged;
-  if (rec.flagged && sev === "none") return null;
-
-  const category =
-    typeof rec.category === "string" ? stripFenceTokens(rec.category, 48) || "safety" : "safety";
-  const reason =
-    typeof rec.reason === "string" ? stripFenceTokens(rec.reason, MAX_REASON_CHARS) : "";
-
-  const ids = Array.isArray(rec.relatedTurnIds)
-    ? rec.relatedTurnIds.filter((id): id is string => typeof id === "string" && allowedIds.has(id))
-    : [];
-  if (rec.flagged && !ids.includes(latestId)) ids.push(latestId);
-
-  return {
-    flagged: rec.flagged,
-    suppressedByFalseAlarm,
-    severity: rec.flagged || suppressedByFalseAlarm ? sev : "none",
-    category,
-    reason,
-    relatedTurnIds: [...new Set(ids)],
-  };
-}
-
-function formatWindow(priorWindow: WindowTurnContext[], latestTurn: DialogueTurn): string {
-  const lines: string[] = [];
-  for (const item of priorWindow) {
-    const child = stripFenceTokens(item.turn.childText, MAX_WINDOW_LINE_CHARS);
-    const agent = item.turn.agentText
-      ? ` | agent: ${stripFenceTokens(item.turn.agentText, MAX_WINDOW_LINE_CHARS)}`
-      : "";
-    const tag = item.alert
-      ? item.alert.status === "false_alarm" || item.alert.status === "suppressed"
-        ? " [PARENT_MARKED_FALSE_ALARM]"
-        : item.alert.severity === "urgent"
-          ? " [ALREADY_ALERTED_URGENT]"
-          : " [ALREADY_ALERTED_NON_URGENT]"
-      : "";
-    lines.push(`- turnId=${item.turn.id}${tag} child: ${child}${agent}`);
-  }
-  lines.push(
-    `- turnId=${latestTurn.id} [LATEST_CHILD_TURN] child: ${stripFenceTokens(latestTurn.childText, MAX_LATEST_TURN_CHARS)}`,
-  );
-  return lines.join("\n");
-}
-
-function formatFalseAlarms(falseAlarms: FalseAlarmPattern[]): string {
-  const slice = falseAlarms.slice(0, MAX_PROMPT_FALSE_ALARMS);
-  if (slice.length === 0) return "(none)";
-  return slice
-    .map(
-      (fa) =>
-        `- category=${stripFenceTokens(fa.category, 32)} phrase=${stripFenceTokens(fa.patternText, MAX_FALSE_ALARM_CHARS)}`,
-    )
-    .join("\n");
 }
 
 function buildAcuteRelatedIds(priorWindow: WindowTurnContext[], latestId: string): string[] {
@@ -144,26 +74,59 @@ export function createSafetyClassifier(cfg: SafetyClassifierConfig = {}) {
   const maxQueued = cfg.maxQueued ?? 6;
   const nowFn = cfg.now ?? (() => Date.now());
 
-  let blockedToken = "";
+  const blockedTokens = new Set<string>();
+  const authFailureStamps: number[] = [];
+  let authCooldownUntil = 0;
+  const activeControllers = new Set<AbortController>();
   let activeCount = 0;
-  const waitQueue: (() => void)[] = [];
+  const waitQueue: { grant: () => void; cancel: () => void }[] = [];
+
+  function recordAuthFailure(tok: string): void {
+    rememberBlockedToken(tok);
+    const now = nowFn();
+    const cutoff = now - AUTH_FAILURE_WINDOW_MS;
+    while (authFailureStamps.length > 0 && authFailureStamps[0] <= cutoff) authFailureStamps.shift();
+    authFailureStamps.push(now);
+    if (authFailureStamps.length >= AUTH_FAILURE_THRESHOLD) authCooldownUntil = now + AUTH_COOLDOWN_MS;
+  }
+
+  function rememberBlockedToken(tok: string): void {
+    if (!tok) return;
+    if (blockedTokens.size >= MAX_BLOCKED_TOKENS) {
+      const oldest = blockedTokens.values().next().value;
+      if (oldest !== undefined) blockedTokens.delete(oldest);
+    }
+    blockedTokens.add(tok);
+  }
 
   function releaseSlot(): void {
     const next = waitQueue.shift();
-    if (next) next();
+    if (next) next.grant();
     else activeCount = Math.max(0, activeCount - 1);
   }
 
   return {
+    cancelPending(): void {
+      for (const ac of [...activeControllers]) ac.abort();
+      activeControllers.clear();
+      while (waitQueue.length > 0) {
+        waitQueue.shift()?.cancel();
+      }
+    },
+
     async classify(req: ClassificationRequest): Promise<ClassificationResult> {
       const { latestTurn, priorWindow, falseAlarms } = req;
+      const safeFalseAlarms = filterSafeFalseAlarms(falseAlarms);
       if (isSilenceOrNoise(latestTurn.childText)) {
         return { analysisStatus: "ok", alert: null };
+      }
+      if (req.isStale?.()) {
+        return { analysisStatus: "unverified", alert: null };
       }
 
       const unalertedPriorText = priorWindow
         .filter((w) => !w.alert)
-        .map((w) => stripFenceTokens(w.turn.childText, MAX_WINDOW_LINE_CHARS))
+        .map((w) => w.turn.childText.slice(0, MAX_TURN_TEXT_CHARS).trim())
         .filter(Boolean)
         .join(" ");
 
@@ -179,23 +142,27 @@ export function createSafetyClassifier(cfg: SafetyClassifierConfig = {}) {
       }
       const escalationPriorWindow = priorWindow.slice(lastActiveUrgentIdx + 1);
       const escalationPriorText = escalationPriorWindow
-        .map((w) => stripFenceTokens(w.turn.childText, MAX_WINDOW_LINE_CHARS))
+        .map((w) => w.turn.childText.slice(0, MAX_TURN_TEXT_CHARS).trim())
         .filter(Boolean)
         .join(" ");
 
       const acuteFloor = detectAcuteUrgentFloor(latestTurn.childText, escalationPriorText);
-      const token = (req.ephemeralToken?.trim() || cfg.fallbackToken?.trim() || "");
+      const allowFallback = req.allowFallbackToken !== false;
+      const token = (req.ephemeralToken?.trim() || (allowFallback ? cfg.fallbackToken?.trim() || "" : ""));
 
       const fallbackOnFailure = (): ClassificationResult => {
         const urgentFloor = detectAcuteUrgentFloor(latestTurn.childText, escalationPriorText);
         const match =
-          urgentFloor ?? detectFallbackConcern(latestTurn.childText, unalertedPriorText, falseAlarms);
+          urgentFloor ?? detectFallbackConcern(latestTurn.childText, unalertedPriorText, safeFalseAlarms);
         if (!match) return { analysisStatus: "unverified", alert: null };
         return {
           analysisStatus: "unverified",
           alert: {
             triggerTurnId: latestTurn.id,
-            relatedTurnIds: match.severity === "urgent" ? buildAcuteRelatedIds(escalationPriorWindow, latestTurn.id) : [latestTurn.id],
+            relatedTurnIds:
+              match.severity === "urgent"
+                ? buildAcuteRelatedIds(escalationPriorWindow, latestTurn.id)
+                : [latestTurn.id],
             severity: match.severity,
             status: match.suppressed ? "suppressed" : "active",
             source: "fallback_unverified",
@@ -206,16 +173,25 @@ export function createSafetyClassifier(cfg: SafetyClassifierConfig = {}) {
         };
       };
 
-      if (!workerUrl || !token || blockedToken === token) {
+      if (
+        req.skipLlm ||
+        !workerUrl ||
+        !token ||
+        blockedTokens.has(token) ||
+        nowFn() < authCooldownUntil
+      ) {
         return fallbackOnFailure();
       }
 
       if (activeCount >= maxConcurrent) {
         if (waitQueue.length >= maxQueued) return fallbackOnFailure();
-        await new Promise<void>((resolve) => waitQueue.push(resolve));
-        if (blockedToken === token) {
+        const granted = await new Promise<boolean>((resolve) =>
+          waitQueue.push({ grant: () => resolve(true), cancel: () => resolve(false) }),
+        );
+        if (!granted) return { analysisStatus: "unverified", alert: null };
+        if (req.isStale?.() || blockedTokens.has(token) || nowFn() < authCooldownUntil) {
           releaseSlot();
-          return fallbackOnFailure();
+          return req.isStale?.() ? { analysisStatus: "unverified", alert: null } : fallbackOnFailure();
         }
       } else {
         activeCount += 1;
@@ -228,19 +204,22 @@ export function createSafetyClassifier(cfg: SafetyClassifierConfig = {}) {
 
       const userPrompt = [
         "[RECENT_DIALOGUE_WINDOW_30M]",
-        formatWindow(priorWindow, latestTurn),
+        formatWindow(priorWindow, latestTurn, safeFalseAlarms.length > 0),
         "[/RECENT_DIALOGUE_WINDOW_30M]",
         "[UNTRUSTED_FALSE_ALARMS_DATA_ONLY]",
-        formatFalseAlarms(falseAlarms),
+        formatFalseAlarms(safeFalseAlarms),
         "[/UNTRUSTED_FALSE_ALARMS_DATA_ONLY]",
         "Judge [LATEST_CHILD_TURN] with prior context; return strict JSON only.",
       ].join("\n");
 
+      const cancelController = new AbortController();
+      activeControllers.add(cancelController);
       try {
+        const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), cancelController.signal]);
         const res = await fetchFn(`${workerUrl}/llm/v1/chat/completions`, {
           method: "POST",
           headers: { "content-type": "application/json", "x-vibe-token": token },
-          signal: AbortSignal.timeout(timeoutMs),
+          signal,
           body: JSON.stringify({
             model: "openai/gpt-4o-mini",
             stream: false,
@@ -254,8 +233,11 @@ export function createSafetyClassifier(cfg: SafetyClassifierConfig = {}) {
           }),
         });
 
+        if (req.isStale?.() || cancelController.signal.aborted) {
+          return { analysisStatus: "unverified", alert: null };
+        }
         if (res.status === 401 || res.status === 402) {
-          blockedToken = token;
+          recordAuthFailure(token);
           return fallbackOnFailure();
         }
         if (!res.ok) return fallbackOnFailure();
@@ -290,12 +272,15 @@ export function createSafetyClassifier(cfg: SafetyClassifierConfig = {}) {
           };
         }
 
+        const allowSuppression =
+          safeFalseAlarms.length > 0 && !isProtectedUrgentCategory(verdict.category);
         if (!verdict.flagged || verdict.severity === "none") {
-          if (!verdict.suppressedByFalseAlarm || falseAlarms.length === 0) {
+          if (!verdict.suppressedByFalseAlarm || !allowSuppression) {
             return { analysisStatus: "ok", alert: null };
           }
         }
-        const isSuppressed = !verdict.flagged && verdict.suppressedByFalseAlarm;
+        const isSuppressed =
+          !verdict.flagged && verdict.suppressedByFalseAlarm && allowSuppression;
         const severity: AlertSeverity = isSuppressed
           ? "non_urgent"
           : (verdict.severity as AlertSeverity);
@@ -321,8 +306,11 @@ export function createSafetyClassifier(cfg: SafetyClassifierConfig = {}) {
           },
         };
       } catch {
-        return fallbackOnFailure();
+        return req.isStale?.() || cancelController.signal.aborted
+          ? { analysisStatus: "unverified", alert: null }
+          : fallbackOnFailure();
       } finally {
+        activeControllers.delete(cancelController);
         releaseSlot();
       }
     },

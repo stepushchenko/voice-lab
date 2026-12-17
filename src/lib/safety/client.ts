@@ -9,7 +9,15 @@ import type {
   TurnReportInput,
 } from "./types";
 
-export const SAFETY_SYNC_CHANNEL = "voice-lab-safety-sync";
+import {
+  defaultServerUrl as resolveLoopbackServerUrl,
+  isValidSafetySseEvent,
+  SafetyServerUnavailableError,
+} from "./validation";
+
+export { resolveLoopbackServerUrl as defaultServerUrl, SafetyServerUnavailableError };
+
+const SAFETY_SYNC_CHANNEL = "voice-lab-safety-sync";
 const DEFAULT_TIMEOUT_MS = 4000;
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 1500;
 const SSE_EVENT_TYPES = [
@@ -19,33 +27,11 @@ const SSE_EVENT_TYPES = [
   "all-cleared",
 ] as const;
 
-export class SafetyServerUnavailableError extends Error {
-  constructor(
-    message = "Safety server is unreachable. Run npm run server and try again.",
-  ) {
-    super(message);
-    this.name = "SafetyServerUnavailableError";
-  }
-}
-
-export interface SafetyClientOptions {
+interface SafetyClientOptions {
   serverUrl?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   bootstrapTimeoutMs?: number;
-}
-
-/** Resolves the safety backend URL, matching `localhost` vs `127.0.0.1` unless explicitly overridden. */
-export function defaultServerUrl(explicit?: string): string {
-  const fromArg = explicit?.trim();
-  if (fromArg) return fromArg.replace(/\/+$/, "");
-  const envUrl =
-    typeof import.meta !== "undefined" && import.meta.env
-      ? (import.meta.env.VITE_SERVER_URL as string | undefined)?.trim()
-      : undefined;
-  if (envUrl) return envUrl.replace(/\/+$/, "");
-  const host = typeof globalThis.location !== "undefined" ? globalThis.location.hostname : "";
-  return host === "localhost" ? "http://localhost:8788" : "http://127.0.0.1:8788";
 }
 
 function callFetch(
@@ -66,7 +52,7 @@ export class HttpSafetyClient implements SafetyClient {
   private readonly configuredExplicitUrl: boolean;
 
   constructor(opts: SafetyClientOptions = {}) {
-    this.serverUrl = defaultServerUrl(opts.serverUrl);
+    this.serverUrl = resolveLoopbackServerUrl(opts.serverUrl);
     this.fetchImpl = opts.fetchImpl;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.bootstrapTimeoutMs = opts.bootstrapTimeoutMs ?? DEFAULT_BOOTSTRAP_TIMEOUT_MS;
@@ -86,15 +72,18 @@ export class HttpSafetyClient implements SafetyClient {
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => controller.abort(), timeoutOverrideMs ?? this.timeoutMs);
     try {
+      const mergedHeaders = new Headers(init.headers);
+      if (!mergedHeaders.has("X-Safety-Client")) mergedHeaders.set("X-Safety-Client", "1");
       const res = await callFetch(this.fetchImpl, `${this.serverUrl}${path}`, {
         ...init,
+        headers: mergedHeaders,
         signal: init.signal ?? controller.signal,
       });
       if (!res.ok) {
         if (
           allowTestEmpty404 &&
           !this.configuredExplicitUrl &&
-          import.meta.env?.MODE === "test" &&
+          import.meta.env.MODE === "test" &&
           res.status === 404
         ) {
           const raw = await res.clone().text().catch(() => "");
@@ -139,14 +128,20 @@ export class HttpSafetyClient implements SafetyClient {
   }
 
   async reportTurn(input: TurnReportInput, vibeToken?: string | null): Promise<void> {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Safety-Client": "1",
+    };
     if (vibeToken) headers["x-vibe-token"] = vibeToken;
-    await callFetch(this.fetchImpl, `${this.serverUrl}/api/turns`, {
+    const res = await callFetch(this.fetchImpl, `${this.serverUrl}/api/turns`, {
       method: "POST",
       headers,
       body: JSON.stringify(input),
       keepalive: true,
-    }).catch(() => undefined);
+    });
+    if (!res.ok && res.status !== 409) {
+      throw new SafetyServerUnavailableError(`Safety server rejected turn (${res.status}).`);
+    }
   }
 
   async reportReply(turnId: string, input: ReplyReportInput): Promise<void> {
@@ -155,7 +150,7 @@ export class HttpSafetyClient implements SafetyClient {
       `${this.serverUrl}/api/turns/${encodeURIComponent(turnId)}/reply`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Safety-Client": "1" },
         body: JSON.stringify(input),
         keepalive: true,
       },
@@ -164,23 +159,41 @@ export class HttpSafetyClient implements SafetyClient {
 
   async markFalseAlarm(
     alertId: string,
-  ): Promise<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[] }> {
-    const result = await this.requestJson<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[] }>(
-      `/api/alerts/${encodeURIComponent(alertId)}/false-alarm`,
-      { method: "POST" },
-    );
-    this.broadcast({ type: "false-alarms-updated", falseAlarms: result.falseAlarms });
+  ): Promise<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[]; resetEpoch?: number }> {
+    const result = await this.requestJson<{
+      alert: SafetyAlert;
+      falseAlarms: FalseAlarmPattern[];
+      resetEpoch?: number;
+    }>(`/api/alerts/${encodeURIComponent(alertId)}/false-alarm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    this.broadcast({
+      type: "false-alarms-updated",
+      falseAlarms: result.falseAlarms,
+      resetEpoch: result.resetEpoch,
+    });
     return result;
   }
 
   async undoFalseAlarm(
     alertId: string,
-  ): Promise<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[] }> {
-    const result = await this.requestJson<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[] }>(
-      `/api/alerts/${encodeURIComponent(alertId)}/undo-false-alarm`,
-      { method: "POST" },
-    );
-    this.broadcast({ type: "false-alarms-updated", falseAlarms: result.falseAlarms });
+  ): Promise<{ alert: SafetyAlert; falseAlarms: FalseAlarmPattern[]; resetEpoch?: number }> {
+    const result = await this.requestJson<{
+      alert: SafetyAlert;
+      falseAlarms: FalseAlarmPattern[];
+      resetEpoch?: number;
+    }>(`/api/alerts/${encodeURIComponent(alertId)}/undo-false-alarm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    this.broadcast({
+      type: "false-alarms-updated",
+      falseAlarms: result.falseAlarms,
+      resetEpoch: result.resetEpoch,
+    });
     return result;
   }
 
@@ -190,6 +203,10 @@ export class HttpSafetyClient implements SafetyClient {
     });
     this.broadcast({ type: "all-cleared", resetEpoch: result.resetEpoch });
     return result;
+  }
+
+  private get channelName(): string {
+    return `${SAFETY_SYNC_CHANNEL}:${this.serverUrl}`;
   }
 
   subscribe(
@@ -204,8 +221,8 @@ export class HttpSafetyClient implements SafetyClient {
       for (const eventName of SSE_EVENT_TYPES) {
         source.addEventListener(eventName, (ev) => {
           try {
-            const parsed = JSON.parse((ev as MessageEvent<string>).data) as SafetySseEvent;
-            onEvent(parsed);
+            const parsed: unknown = JSON.parse((ev as MessageEvent<string>).data);
+            if (isValidSafetySseEvent(parsed)) onEvent(parsed);
           } catch {
             // Ignore malformed keepalive or partial SSE frames.
           }
@@ -215,11 +232,9 @@ export class HttpSafetyClient implements SafetyClient {
 
     let channel: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== "undefined") {
-      channel = new BroadcastChannel(SAFETY_SYNC_CHANNEL);
-      channel.onmessage = (ev: MessageEvent<SafetySseEvent>) => {
-        if (ev.data && typeof ev.data === "object" && "type" in ev.data) {
-          onEvent(ev.data);
-        }
+      channel = new BroadcastChannel(this.channelName);
+      channel.onmessage = (ev: MessageEvent<unknown>) => {
+        if (isValidSafetySseEvent(ev.data)) onEvent(ev.data);
       };
     }
 
@@ -232,7 +247,7 @@ export class HttpSafetyClient implements SafetyClient {
   private broadcast(event: SafetySseEvent): void {
     if (typeof BroadcastChannel === "undefined") return;
     try {
-      const ch = new BroadcastChannel(SAFETY_SYNC_CHANNEL);
+      const ch = new BroadcastChannel(this.channelName);
       ch.postMessage(event);
       ch.close();
     } catch {
