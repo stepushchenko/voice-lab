@@ -166,7 +166,8 @@ export function pendingRow(k: IssuedKey): InterviewKey {
 
 /**
  * The list with this admin's own changes applied, and what is still pending after it:
- * an issued key stops pending once listed, expired or revoked; a revoked one once unlisted.
+ * an issued key stops pending once listed, expired or revoked. A revoked id is kept for the whole
+ * session: the list may catch up with the issue after the revoke and return the key again.
  */
 export function withPending(
   list: InterviewKey[],
@@ -177,7 +178,7 @@ export function withPending(
   const revoked = new Set(pending.revoked);
   const issued = pending.issued.filter((k) => !listed.has(k.id) && !revoked.has(k.id) && k.expiresAt > now);
   const keys = [...issued, ...list.filter((k) => !revoked.has(k.id))].sort((a, b) => b.issuedAt - a.issuedAt);
-  return { keys, pending: { issued, revoked: pending.revoked.filter((id) => listed.has(id)) } };
+  return { keys, pending: { issued, revoked: pending.revoked } };
 }
 
 /** "3h 04m": an expiry timestamp is not something to read off a clock mid-interview. */

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Admin } from "./Admin";
 
@@ -212,6 +212,26 @@ describe("the key list", () => {
       expect(await screen.findByRole("button", { name: `Revoke key for ${NEW.label}` })).toBeTruthy();
       expect(screen.getByText(NEW.hint)).toBeTruthy();
       expect(screen.getAllByText("Not used yet")).toHaveLength(1);
+    });
+
+    it("switches the engine of a key the list does not have yet, and shows the new one", async () => {
+      const spy = worker((_url, init) =>
+        init?.method === "POST" ? Response.json({ ...NEW, token: FULL_KEY }) : Response.json({ keys: [LISTED] }),
+      );
+      render(<Admin />);
+      fireEvent.click(await screen.findByRole("button", { name: /issue key/i }));
+      const row = () => screen.getByRole("button", { name: `Revoke key for ${NEW.label}` }).closest("tr")!;
+      await waitFor(() => expect(row()).toBeTruthy());
+
+      fireEvent.click(within(row()).getByRole("button", { name: "Switch to Deepgram" }));
+      await waitFor(() => expect(within(row()).getByRole("button", { name: "Switch to ElevenLabs" })).toBeTruthy());
+
+      fireEvent.click(within(row()).getByRole("button", { name: "Switch to ElevenLabs" }));
+      await waitFor(() => expect(spy.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(2));
+      const engines = spy.mock.calls
+        .filter(([, init]) => init?.method === "PATCH")
+        .map(([, init]) => JSON.parse(String(init?.body)).engine);
+      expect(engines).toEqual(["deepgram", "elevenlabs"]);
     });
 
     it("drops a revoked key even though the list still returns it", async () => {

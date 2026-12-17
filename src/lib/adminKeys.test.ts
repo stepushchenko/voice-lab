@@ -237,12 +237,17 @@ describe("the list with this admin's own changes", () => {
     expect(pending.issued).toEqual([]);
   });
 
-  it("hides a revoked key the list still returns, until the list drops it", () => {
-    const stale = withPending([fresh, old], { ...NO_PENDING, revoked: ["fresh"] }, now);
-    expect(stale.keys.map((k) => k.id)).toEqual(["old"]);
-    expect(stale.pending.revoked).toEqual(["fresh"]);
+  it("hides a revoked key the list still returns", () => {
+    const { keys } = withPending([fresh, old], { ...NO_PENDING, revoked: ["fresh"] }, now);
 
-    expect(withPending([old], stale.pending, now).pending.revoked).toEqual([]);
+    expect(keys.map((k) => k.id)).toEqual(["old"]);
+  });
+
+  it("keeps hiding a revoked key when the list catches up with its issue only afterwards", () => {
+    const first = withPending([old], { issued: [fresh], revoked: ["fresh"] }, now);
+    const later = withPending([fresh, old], first.pending, now);
+
+    expect(later.keys.map((k) => k.id)).toEqual(["old"]);
   });
 
   it("does not show a key issued and revoked before the list ever had it", () => {

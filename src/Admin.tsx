@@ -156,7 +156,10 @@ export function Admin() {
   const switchEngine = (k: InterviewKey) =>
     run(async () => {
       const client = createAdminClient(workerUrl, session);
-      await client.setEngine(k.id, k.engine === "deepgram" ? "elevenlabs" : "deepgram");
+      const next: Engine = k.engine === "deepgram" ? "elevenlabs" : "deepgram";
+      await client.setEngine(k.id, next);
+      const issued = pending.current.issued.map((p) => (p.id === k.id ? { ...p, engine: next } : p));
+      pending.current = { ...pending.current, issued };
       show(await client.list());
     });
 
