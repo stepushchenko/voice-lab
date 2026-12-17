@@ -8,6 +8,8 @@ export type Engine = "elevenlabs" | "deepgram";
 export interface SessionDeps {
   bus: EventBus;
   transport: Transport;
+  /** Optional safety-aware system prompt override used at session start. */
+  systemPrompt?: string;
   /** Called when a turn completes, with what each stage cost. */
   onTurn: (metrics: TurnMetrics) => void;
   /**
@@ -22,6 +24,8 @@ export interface VoiceSession {
   readonly isRunning: boolean;
   /** The spectrum of the audio playing right now, or null when nothing is. */
   mouthSpectrum(): Uint8Array | null;
+  /** Pushes live non-interrupting context (e.g., parent false-alarm exclusions) to an active session. */
+  updateContext?(text: string): void;
   start(): Promise<void>;
   stop(): Promise<void>;
 }

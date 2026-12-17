@@ -77,6 +77,7 @@ export class DeepgramSession implements VoiceSession {
   private lastError: string | undefined;
   private injection: { text: string; settle: (spoken: boolean) => void } | null = null;
   private sharpen = new Desmoother();
+  private lastContext = "";
 
   constructor(private deps: DeepgramSessionDeps) {}
 
@@ -94,6 +95,7 @@ export class DeepgramSession implements VoiceSession {
     if (this.running) return;
     this.stopping = false;
     this.resetTurn();
+    this.lastContext = "";
 
     // Microphone first: a denied permission should fail before a token is spent.
     const audio = (this.deps.audio ?? createBrowserAudio)();
@@ -126,6 +128,13 @@ export class DeepgramSession implements VoiceSession {
       this.injection = { text: message.trim(), settle: resolve };
       this.send({ type: "InjectAgentMessage", message, behavior });
     });
+  }
+
+  updateContext(text: string): void {
+    const clean = text.trim();
+    if (!this.running || !this.ready || !clean || clean === this.lastContext) return;
+    this.lastContext = clean;
+    this.send({ type: "UpdatePrompt", prompt: clean });
   }
 
   async stop(): Promise<void> {
@@ -186,7 +195,7 @@ export class DeepgramSession implements VoiceSession {
         listen: { provider: { type: "deepgram", model: DEEPGRAM_MODELS.listen, language: "en" } },
         think: {
           provider: { type: "open_ai", model: DEEPGRAM_MODELS.think },
-          prompt: SYSTEM_PROMPT,
+          prompt: this.deps.systemPrompt || SYSTEM_PROMPT,
           ...(functions?.length ? { functions } : {}),
         },
         speak: { provider: { type: "deepgram", model: DEEPGRAM_MODELS.speak } },

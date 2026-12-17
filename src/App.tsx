@@ -3,50 +3,31 @@ import { EventBus } from "./lib/events";
 import { createSession } from "./lib/pipeline/createSession";
 import type { Engine, SessionDeps, VoiceSession } from "./lib/pipeline/session";
 import { BACKUP_ENGINE_NOTICE } from "./lib/engine";
-import { createTransport, WorkerError } from "./lib/transport";
+import { createTransport } from "./lib/transport";
 import { loadConfig } from "./lib/config";
 import type { TurnMetrics } from "./lib/types";
-import { loadToken, saveToken } from "./lib/tokenStore";
+import { loadToken } from "./lib/tokenStore";
 import { Recorder, fixtureFilename, toFixtureJson } from "./lib/recorder";
+import { startFailureMessage } from "./lib/startFailureMessage";
+import type { SafetyClient } from "./lib/safety/types";
+import { useSafetySession } from "./lib/safety/useSafetySession";
+import { useAutoDismiss } from "./lib/useAutoDismiss";
+import { TokenGate } from "./TokenGate";
 import { Waterfall } from "./scene/Waterfall";
 import { StageBreakdown } from "./scene/StageBreakdown";
 import { Transcript } from "./scene/Transcript";
 import { Mouth } from "./scene/Mouth";
 import "./scene/tokens.css";
+import "./parent.css";
 
-/**
- * Turns a failed start into something the visitor can act on. The browser's own wording
- * for a denied microphone ("Permission denied") does not say which permission, or where.
- */
-export function startFailureMessage(e: unknown, engine: Engine = "elevenlabs"): string {
-  const name = e instanceof DOMException ? e.name : "";
-  const raw = e instanceof Error ? e.message : String(e);
+export { startFailureMessage };
 
-  if (name === "NotAllowedError" || /permission|denied/i.test(raw)) {
-    return "The microphone is blocked. Allow it in the address bar, then start again.";
-  }
-  if (name === "NotFoundError") {
-    return "No microphone found. Connect one and start again.";
-  }
-  // The Worker answers a spent voice budget with 402 for a ticket and a close reason on the socket.
-  if ((e instanceof WorkerError && e.status === 402) || /voice budget/i.test(raw)) {
-    return "This key has used its voice budget. Ask the interviewer for a new key.";
-  }
-  // Past the microphone, the backup engine fails on our key or on a service it depends on:
-  // a Worker 502 or a dropped socket is not the visitor's token.
-  if (engine === "deepgram") {
-    if (e instanceof WorkerError && e.status === 401) {
-      return "The access token was not accepted or has expired. Open settings and paste it again.";
-    }
-    return "Backup engine is unavailable right now, try again later.";
-  }
-  if (/401|403|token/i.test(raw)) {
-    return "The access token was rejected. Open settings and paste it again.";
-  }
-  return raw;
+export interface AppProps {
+  safetyClient?: SafetyClient;
+  serverUrl?: string;
 }
 
-export function App() {
+export function App({ safetyClient, serverUrl }: AppProps = {}) {
   // The token comes from IndexedDB, i.e. asynchronously, so config lives in state.
   // The first render is offline and flips to live mode once the token is read.
   const [storedToken, setStoredToken] = useState("");
@@ -95,6 +76,10 @@ export function App() {
   const [savedAs, setSavedAs] = useState<string | null>(null);
   // The session is built before the save helper exists, and its `onEnded` needs to call it.
   const saveRecordingRef = useRef<(() => void) | null>(null);
+  const clearError = useCallback(() => setError(null), []);
+  const clearSavedAs = useCallback(() => setSavedAs(null), []);
+  useAutoDismiss(error, clearError);
+  useAutoDismiss(savedAs, clearSavedAs);
 
   const transport = useMemo(
     () => createTransport({ workerUrl: config.workerUrl, vibeToken: config.vibeToken }),
@@ -120,6 +105,28 @@ export function App() {
   /** The engine the last start attempt used, so its failure is worded for that engine. */
   const engineRef = useRef<Engine>("elevenlabs");
 
+  const handleAllCleared = useCallback(() => {
+    generationRef.current += 1;
+    const active = sessionRef.current;
+    sessionRef.current = null;
+    if (active?.isRunning) void active.stop();
+    setTalking(false);
+    setMetrics(null);
+    setEndedBy(null);
+    setError(null);
+    setSavedAs(null);
+  }, []);
+
+  const safety = useSafetySession({
+    bus,
+    vibeToken: config.vibeToken,
+    sessionRef,
+    externalClient: safetyClient,
+    serverUrl,
+    onAllCleared: handleAllCleared,
+  });
+  const stopReporter = safety.stopReporter;
+
   const sessionDeps = useMemo((): SessionDeps => {
     return {
       bus,
@@ -129,6 +136,7 @@ export function App() {
         recorder.addTurn(turn);
       },
       onEnded: (reason, message) => {
+        stopReporter();
         setTalking(false);
         // The agent can hang up on its own, in which case the transport button is never
         // pressed — without this the recording of that conversation is simply lost.
@@ -142,7 +150,7 @@ export function App() {
         setEndedBy(reason);
       },
     };
-  }, [bus, transport, recorder]);
+  }, [bus, transport, recorder, stopReporter]);
 
   // Stable across renders on purpose. The mouth's animation loop depends on this
   // callback, and handing it a fresh arrow every render used to tear the loop down
@@ -172,6 +180,7 @@ export function App() {
     setError(null);
     const running = sessionRef.current;
     if (running?.isRunning) {
+      stopReporter();
       await running.stop();
       setTalking(false);
       setEndedBy("user");
@@ -186,22 +195,29 @@ export function App() {
         setSavedAs(null);
         recorder.start();
       }
+      // Fail-closed: load active parent false-alarm exclusions and verify safety server before spending a voice ticket.
+      const bootstrap = await safety.loadBootstrap();
+      if (!mountedRef.current) return;
       // An old Worker without the engine route means the default engine, not a failure.
       const current = await transport.engine().catch(() => "elevenlabs" as const);
       if (!mountedRef.current) return;
       setEngine(current);
       engineRef.current = current;
       const generation = generationRef.current;
-      const session = createSession(current, sessionDeps);
+      const systemPrompt = safety.buildPrompt(bootstrap.falseAlarms, current);
+      const session = createSession(current, { ...sessionDeps, systemPrompt });
       sessionRef.current = session;
+      safety.startReporter();
       await session.start();
       // Torn down mid-start: stop() then found nothing open yet, so the session is ours to close.
       if (generation !== generationRef.current) {
+        stopReporter();
         await session.stop();
         return;
       }
       setTalking(true);
     } catch (e) {
+      stopReporter();
       setError(startFailureMessage(e, engineRef.current));
       setTalking(false);
     } finally {
@@ -213,10 +229,11 @@ export function App() {
   useEffect(
     () => () => {
       generationRef.current += 1;
+      stopReporter();
       void sessionRef.current?.stop();
       sessionRef.current = null;
     },
-    [sessionDeps],
+    [sessionDeps, stopReporter],
   );
 
   return (
@@ -237,6 +254,9 @@ export function App() {
           </span>
           <span className="spacer" />
           <span>window 6s</span>
+          <a className="settings-toggle" href="?parent">
+            parent
+          </a>
           {/* With no token the gate is open anyway, so the toggle would move nothing. */}
           {!config.offline && (
             <button
@@ -296,10 +316,12 @@ export function App() {
             </p>
           )}
 
-          <p className="status-line">{error}</p>
+          <p className={error ? "status-line parent-error-text" : "status-line"} role={error ? "alert" : undefined}>
+            {error}
+          </p>
 
           <div className="run">
-            <div className="run-left">
+            <div className="run-left" key={safety.resetEpoch}>
               <Waterfall bus={bus} />
               <Transcript bus={bus} />
             </div>
@@ -311,81 +333,5 @@ export function App() {
       </section>
 
     </main>
-  );
-}
-
-/**
- * Settings, folded away behind the header toggle: the token that unlocks live mode,
- * plus the two audio knobs that decide when a turn ends. Both matter in practice —
- * room noise differs, and a threshold tuned in a quiet room clips words in a loud one.
- */
-function TokenGate({
-  token,
-  onChange,
-}: {
-  token: string;
-  onChange: (next: string) => void;
-}) {
-  const [draft, setDraft] = useState("");
-  const [saving, setSaving] = useState(false);
-
-  return (
-    <div className="settings" data-gate={!token}>
-      {token ? (
-        <div className="settings-block">
-          <p className="settings-state">
-            Token saved. Press “Start conversation” below and allow the microphone.
-          </p>
-          <button
-            type="button"
-            className="settings-secondary"
-            onClick={async () => {
-              await saveToken("");
-              onChange("");
-            }}
-          >
-            Forget token
-          </button>
-        </div>
-      ) : (
-        <form
-          className="settings-block"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            const next = draft.trim();
-            if (!next) return;
-            setSaving(true);
-            await saveToken(next);
-            onChange(next);
-            setSaving(false);
-            setDraft("");
-          }}
-        >
-          <label htmlFor="token">Step 1 — paste your access token</label>
-          <div className="settings-row">
-            <input
-              id="token"
-              type="password"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              placeholder="vibe_…"
-              // No autoComplete: this is not the user's own password, no reason to
-              // offer it to password managers.
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <button type="submit" disabled={saving || !draft.trim()}>
-              {saving ? "Saving…" : "Save"}
-            </button>
-          </div>
-          <p className="settings-hint">
-            The token came with your invite. Stored encrypted in this browser, so you
-            paste it once.
-          </p>
-        </form>
-      )}
-
-
-    </div>
   );
 }

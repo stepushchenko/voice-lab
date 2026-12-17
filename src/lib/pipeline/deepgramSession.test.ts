@@ -104,9 +104,10 @@ afterEach(() => {
 
 interface HarnessOptions {
   functions?: ClientFunction[];
+  systemPrompt?: string;
 }
 
-async function harness({ functions }: HarnessOptions = {}) {
+async function harness({ functions, systemPrompt }: HarnessOptions = {}) {
   const bus = new EventBus();
   const events: PipelineEvent[] = [];
   bus.on((e) => events.push(e));
@@ -116,6 +117,7 @@ async function harness({ functions }: HarnessOptions = {}) {
 
   const session = new DeepgramSession({
     bus,
+    systemPrompt,
     transport: { deepgramToken: async () => ({ url: PROXY_URL }) } as never,
     onTurn: (m) => turns.push(m),
     onEnded: (reason, message) => ended.push({ reason, message }),
@@ -441,4 +443,17 @@ test("every new turn is announced, so per-turn readouts start over", async () =>
   audio.drain();
 
   expect(starts()).toBe(before + 1);
+});
+
+test("uses custom systemPrompt and deduplicates live UpdatePrompt deltas", async () => {
+  const { session, socket } = await harness({ systemPrompt: "Custom Deepgram safety prompt" });
+  const settings = socket.json().find((m) => m.type === "Settings");
+  expect(settings.agent.think.prompt).toBe("Custom Deepgram safety prompt");
+
+  session.updateContext("delta-1");
+  session.updateContext("delta-1");
+  session.updateContext("delta-2");
+
+  const updates = socket.json().filter((m) => m.type === "UpdatePrompt");
+  expect(updates.map((u) => u.prompt)).toEqual(["delta-1", "delta-2"]);
 });

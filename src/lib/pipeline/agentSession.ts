@@ -96,7 +96,7 @@ export class AgentSession implements VoiceSession {
       connectionType: "websocket",
 
       // The role travels with the handshake: the server applies it only at start.
-      overrides: { agent: { prompt: { prompt: SYSTEM_PROMPT } } },
+      overrides: { agent: { prompt: { prompt: this.deps.systemPrompt || SYSTEM_PROMPT } } },
 
       onModeChange: ({ mode }) => {
         // `Mode` is only "speaking" | "listening" — there is no third value, so the model's
@@ -249,6 +249,12 @@ export class AgentSession implements VoiceSession {
     this.intervals = [];
     this.lanes.clear();
     this.vadOpen = false;
+  }
+
+  updateContext(text: string): void {
+    const clean = text.trim();
+    if (!this.running || !this.conversation || !clean) return;
+    this.conversation.sendContextualUpdate(clean);
   }
 
   async stop(): Promise<void> {

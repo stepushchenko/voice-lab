@@ -8,9 +8,12 @@ Live: https://unimatch-hiring.github.io/voice-lab/
 
 ## Running it
 
+Run the frontend and the standalone child-safety server in two terminals:
+
 ```sh
 npm ci
-npm run dev     # http://localhost:5173
+npm run server  # http://127.0.0.1:8788 (SQLite store + SSE + LLM alert analyzer)
+npm run dev     # http://localhost:5173 (child view; ?parent opens parent monitor)
 ```
 
 `npm test` runs the tests, `npm run build` type-checks and builds.

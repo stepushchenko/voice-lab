@@ -9,6 +9,7 @@ import { TurnModel } from "../../scene/turnModel";
 const handlers: Record<string, (arg?: unknown) => void> = {};
 /** What the session asked the SDK for, so the handshake itself can be asserted on. */
 let startOptions: Record<string, unknown> = {};
+let sendContextualUpdate = vi.fn();
 
 vi.mock("@elevenlabs/client", () => ({
   Conversation: {
@@ -17,8 +18,10 @@ vi.mock("@elevenlabs/client", () => ({
       for (const [key, value] of Object.entries(opts)) {
         if (typeof value === "function") handlers[key] = value as () => void;
       }
+      sendContextualUpdate = vi.fn();
       return {
         endSession: async () => {},
+        sendContextualUpdate,
         getOutputVolume: () => 0,
         getOutputByteFrequencyData: () => new Uint8Array(1024),
       };
@@ -30,7 +33,7 @@ afterEach(() => vi.restoreAllMocks());
 
 const PROXY_URL = "wss://worker.test/agent/ws?ticket=t";
 
-async function harness() {
+async function harness(systemPrompt?: string) {
   const bus = new EventBus();
   const events: PipelineEvent[] = [];
   bus.on((e) => events.push(e));
@@ -39,6 +42,7 @@ async function harness() {
 
   const session = new AgentSession({
     bus,
+    systemPrompt,
     transport: { agentToken: async () => ({ url: PROXY_URL }) } as never,
     onTurn: (m) => turns.push(m),
     onEnded: () => {},
@@ -147,4 +151,20 @@ test("end to end is the turn's wall-clock time, not the sum of overlapping stage
   at(2000, () => handlers.onModeChange?.({ mode: "listening" } as never));
 
   expect(turns[0].totalMs).toBe(2000);
+});
+
+test("uses custom safety systemPrompt and sends contextual updates only while running", async () => {
+  const { session } = await harness("Custom safety role");
+  const overrides = startOptions.overrides as
+    | { agent?: { prompt?: { prompt?: string } } }
+    | undefined;
+  expect(overrides?.agent?.prompt?.prompt).toBe("Custom safety role");
+
+  session.updateContext("[PARENT_FALSE_ALARM] chips");
+  expect(sendContextualUpdate).toHaveBeenCalledTimes(1);
+  expect(sendContextualUpdate).toHaveBeenCalledWith("[PARENT_FALSE_ALARM] chips");
+
+  await session.stop();
+  session.updateContext("after stop");
+  expect(sendContextualUpdate).toHaveBeenCalledTimes(1);
 });
